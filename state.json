@@ -6,7 +6,7 @@
     "DOTUSDT": "WAIT",
     "TFUELUSDT": "WAIT",
     "POLUSDT": "WAIT",
-    "GRTUSDT": "AT RISK",
+    "GRTUSDT": "WAIT",
     "AVAXUSDT": "WAIT",
     "1INCHUSDT": "ACCUMULATE",
     "ICPUSDT": "WAIT",
@@ -14531,9 +14531,9 @@
   },
   "dataSource": "binance",
   "fx": {
-    "rate": 104.95,
-    "bank": 92.58,
-    "multiplier": 1.1336
+    "rate": 104.35,
+    "bank": 92.59,
+    "multiplier": 1.127
   },
   "last_discovery": "2026-11-28"
 }
