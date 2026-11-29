@@ -6,10 +6,10 @@
     "DOTUSDT": "ACCUMULATE",
     "TFUELUSDT": "WAIT",
     "POLUSDT": "WAIT",
-    "GRTUSDT": "WAIT",
+    "GRTUSDT": "AT RISK",
     "AVAXUSDT": "WAIT",
     "1INCHUSDT": "ACCUMULATE",
-    "ICPUSDT": "ACCUMULATE",
+    "ICPUSDT": "WAIT",
     "XNOUSDT": "AT RISK",
     "ETHUSDT": "WAIT",
     "BTCUSDT": "WAIT"
@@ -14513,7 +14513,7 @@
       "fetchedAt": 1795677078186.5537
     }
   },
-  "last_daily": "2026-11-28",
+  "last_daily": "2026-11-29",
   "dca_log": {},
   "discovery_candidates": {
     "PENDLEUSDT": {
