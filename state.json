@@ -3,12 +3,12 @@
     "EGLDUSDT": "AT RISK",
     "KAVAUSDT": "WAIT",
     "AXSUSDT": "WAIT",
-    "DOTUSDT": "ACCUMULATE",
+    "DOTUSDT": "WAIT",
     "TFUELUSDT": "WAIT",
     "POLUSDT": "WAIT",
     "GRTUSDT": "WAIT",
     "AVAXUSDT": "WAIT",
-    "1INCHUSDT": "WAIT",
+    "1INCHUSDT": "ACCUMULATE",
     "ICPUSDT": "WAIT",
     "XNOUSDT": "AT RISK",
     "ETHUSDT": "WAIT",
@@ -14513,7 +14513,7 @@
       "fetchedAt": 1795677078186.5537
     }
   },
-  "last_daily": "2026-11-29",
+  "last_daily": "2026-11-30",
   "dca_log": {},
   "discovery_candidates": {
     "XLMUSDT": {
