@@ -1048,7 +1048,7 @@ def classify_holding(coin_id, md, item, ta, macro_ta, dca_log, rate):
     swing_high, swing_window = (gate_high if gate_high is not None else effective_high), gate_high_window
     ema_stretch_pct = (cur - live_ema_long) / live_ema_long * 100 if (live_ema_long is not None and live_ema_long > 0 and cur is not None) else None
     surge_30d_pct = calc_return_pct(live_closes, 30)
-    if swing_high is not None and cur is not None and signal not in ("EXIT", "AT RISK", "ACCUMULATE", "TRIM"):
+    if swing_high is not None and cur is not None and signal not in ("EXIT", "ACCUMULATE", "TRIM"):
         below_high_pct = (swing_high - cur) / swing_high * 100
         near_high_pct = (ta or {}).get("nearLowThresholdPct", DCA_DIP_NEAR_PCT)
         near_high = below_high_pct <= near_high_pct
@@ -1076,7 +1076,7 @@ def classify_holding(coin_id, md, item, ta, macro_ta, dca_log, rate):
         elif near_high:
             reason = f"{reason} Also {below_high_pct:.2f}% below its {swing_window}d high, but RSI ({f2(live_rsi)}) hasn't reached this coin's own overbought zone (≥{ob:.2f}) yet."
 
-    if target and cur is not None and cur >= target * (1 - TARGET_PROXIMITY_PCT / 100) and signal not in ("EXIT", "AT RISK"):
+    if target and cur is not None and cur >= target * (1 - TARGET_PROXIMITY_PCT / 100) and signal != "EXIT":
         signal = "TRIM"
         strength = 80 if cur >= target else 70
         reason = f"Price is at or within {TARGET_PROXIMITY_PCT:.2f}% of your target ({fmt_inr(target)}) — worth considering a trim regardless of what the underlying discount signal says."
@@ -1320,6 +1320,9 @@ def main():
     else:
         for cid, r in results.items():
             if prev_signals.get(cid) != r["signal"]:
+                if r["signal"] == "AT RISK":  # watch-only: no alert (still stored, so a later TRIM/SWING TRIM/EXIT alerts)
+                    print(f"Signal change (no alert): {PORTFOLIO[cid]['symbol']} {prev_signals.get(cid)} -> AT RISK")
+                    continue
                 if not send_telegram(change_message(cid, prev_signals.get(cid), r)):
                     undelivered.add(cid)
                 print(f"Signal change: {PORTFOLIO[cid]['symbol']} {prev_signals.get(cid)} -> {r['signal']}")
