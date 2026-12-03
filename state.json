@@ -4,11 +4,11 @@
     "KAVAUSDT": "WAIT",
     "AXSUSDT": "WAIT",
     "DOTUSDT": "WAIT",
-    "TFUELUSDT": "AT RISK",
+    "TFUELUSDT": "WAIT",
     "POLUSDT": "WAIT",
     "GRTUSDT": "WAIT",
     "AVAXUSDT": "WAIT",
-    "1INCHUSDT": "ACCUMULATE",
+    "1INCHUSDT": "WAIT",
     "ICPUSDT": "WAIT",
     "XNOUSDT": "AT RISK",
     "ETHUSDT": "WAIT",
@@ -14411,10 +14411,10 @@
     "EGLDUSDT": {
       "binAthUsd": 544.25,
       "binAthDate": "2021-11-23",
-      "binAtlUsd": 2.116,
-      "binAtlDate": "2026-11-25",
+      "binAtlUsd": 2.002,
+      "binAtlDate": "2026-12-03",
       "binListDate": "2020-08-31",
-      "fetchedAt": 1795677060724.5842
+      "fetchedAt": 1796334290854.578
     },
     "KAVAUSDT": {
       "binAthUsd": 9.218,
@@ -14422,7 +14422,7 @@
       "binAtlUsd": 0.0054,
       "binAtlDate": "2025-10-10",
       "binListDate": "2019-10-21",
-      "fetchedAt": 1795677062562.0203
+      "fetchedAt": 1796334292902.2576
     },
     "AXSUSDT": {
       "binAthUsd": 166.09,
@@ -14430,7 +14430,7 @@
       "binAtlUsd": 0.1,
       "binAtlDate": "2020-11-04",
       "binListDate": "2020-11-02",
-      "fetchedAt": 1795677063986.9958
+      "fetchedAt": 1796334294938.861
     },
     "DOTUSDT": {
       "binAthUsd": 55.09,
@@ -14446,15 +14446,15 @@
       "binAtlUsd": 0.000772,
       "binAtlDate": "2020-03-13",
       "binListDate": "2019-05-20",
-      "fetchedAt": 1795677066838.0178
+      "fetchedAt": 1796334297268.1748
     },
     "POLUSDT": {
       "binAthUsd": 1.0,
       "binAthDate": "2024-09-13",
-      "binAtlUsd": 0.06746,
-      "binAtlDate": "2026-07-01",
+      "binAtlUsd": 0.06676,
+      "binAtlDate": "2026-12-03",
       "binListDate": "2024-09-09",
-      "fetchedAt": 1795677068174.1965
+      "fetchedAt": 1796334299314.2466
     },
     "GRTUSDT": {
       "binAthUsd": 2.88073,
@@ -14462,7 +14462,7 @@
       "binAtlUsd": 0.01299,
       "binAtlDate": "2026-08-18",
       "binListDate": "2020-12-14",
-      "fetchedAt": 1795677069611.895
+      "fetchedAt": 1796334302072.412
     },
     "AVAXUSDT": {
       "binAthUsd": 147.0,
@@ -14470,7 +14470,7 @@
       "binAtlUsd": 0.85,
       "binAtlDate": "2020-09-22",
       "binListDate": "2020-09-21",
-      "fetchedAt": 1795677071048.3958
+      "fetchedAt": 1796334304928.7498
     },
     "1INCHUSDT": {
       "binAthUsd": 7.8748,
@@ -14486,7 +14486,7 @@
       "binAtlUsd": 1.16,
       "binAtlDate": "2025-10-10",
       "binListDate": "2021-05-10",
-      "fetchedAt": 1795677073891.4019
+      "fetchedAt": 1796334306979.6504
     },
     "XNOUSDT": {
       "binAthUsd": 3.89,
@@ -14494,7 +14494,7 @@
       "binAtlUsd": 0.153,
       "binAtlDate": "2025-10-10",
       "binListDate": "2022-01-24",
-      "fetchedAt": 1795677075322.707
+      "fetchedAt": 1796334309014.5364
     },
     "ETHUSDT": {
       "binAthUsd": 4956.78,
@@ -14502,7 +14502,7 @@
       "binAtlUsd": 81.79,
       "binAtlDate": "2018-12-15",
       "binListDate": "2017-08-14",
-      "fetchedAt": 1795677076752.4014
+      "fetchedAt": 1796334311119.0818
     },
     "BTCUSDT": {
       "binAthUsd": 126199.63,
@@ -14510,10 +14510,10 @@
       "binAtlUsd": 2817.0,
       "binAtlDate": "2017-09-15",
       "binListDate": "2017-08-14",
-      "fetchedAt": 1795677078186.5537
+      "fetchedAt": 1796334313152.6062
     }
   },
-  "last_daily": "2026-12-02",
+  "last_daily": "2026-12-03",
   "dca_log": {},
   "discovery_candidates": {
     "XLMUSDT": {
@@ -14527,9 +14527,9 @@
   },
   "dataSource": "binance",
   "fx": {
-    "rate": 101.35,
-    "bank": 92.57,
-    "multiplier": 1.0948
+    "rate": 103.29,
+    "bank": 92.8,
+    "multiplier": 1.113
   },
   "last_discovery": "2026-12-03"
 }
