@@ -1119,7 +1119,7 @@
       ],
       "volMedUsd": 224258.09612,
       "closesEndTs": 1796169600000,
-      "timestamp": 1796266330773.011,
+      "timestamp": 1796266439526.4082,
       "schemaVersion": 8
     },
     "KAVAUSDT": {
@@ -2226,7 +2226,7 @@
       ],
       "volMedUsd": 1529924.40683,
       "closesEndTs": 1796169600000,
-      "timestamp": 1796266330773.011,
+      "timestamp": 1796266439526.4082,
       "schemaVersion": 8
     },
     "AXSUSDT": {
@@ -3333,7 +3333,7 @@
       ],
       "volMedUsd": 545838.21054,
       "closesEndTs": 1796169600000,
-      "timestamp": 1796266330773.011,
+      "timestamp": 1796266439526.4082,
       "schemaVersion": 8
     },
     "DOTUSDT": {
@@ -4440,7 +4440,7 @@
       ],
       "volMedUsd": 2825413.77709,
       "closesEndTs": 1796169600000,
-      "timestamp": 1796266330773.011,
+      "timestamp": 1796266439526.4082,
       "schemaVersion": 8
     },
     "TFUELUSDT": {
@@ -5547,7 +5547,7 @@
       ],
       "volMedUsd": 109596.42429,
       "closesEndTs": 1796169600000,
-      "timestamp": 1796266330773.011,
+      "timestamp": 1796266439526.4082,
       "schemaVersion": 8
     },
     "POLUSDT": {
@@ -6654,7 +6654,7 @@
       ],
       "volMedUsd": 2737722.682028,
       "closesEndTs": 1796169600000,
-      "timestamp": 1796266330773.011,
+      "timestamp": 1796266439526.4082,
       "schemaVersion": 8
     },
     "GRTUSDT": {
@@ -7761,7 +7761,7 @@
       ],
       "volMedUsd": 441524.59744,
       "closesEndTs": 1796169600000,
-      "timestamp": 1796266330773.011,
+      "timestamp": 1796266439526.4082,
       "schemaVersion": 8
     },
     "AVAXUSDT": {
@@ -8868,7 +8868,7 @@
       ],
       "volMedUsd": 12548343.6795,
       "closesEndTs": 1796169600000,
-      "timestamp": 1796266330773.011,
+      "timestamp": 1796266439526.4082,
       "schemaVersion": 8
     },
     "1INCHUSDT": {
@@ -9975,7 +9975,7 @@
       ],
       "volMedUsd": 379139.21622,
       "closesEndTs": 1796169600000,
-      "timestamp": 1796266330773.011,
+      "timestamp": 1796266439526.4082,
       "schemaVersion": 8
     },
     "ICPUSDT": {
@@ -11082,7 +11082,7 @@
       ],
       "volMedUsd": 4421681.0941,
       "closesEndTs": 1796169600000,
-      "timestamp": 1796266330773.011,
+      "timestamp": 1796266439526.4082,
       "schemaVersion": 8
     },
     "XNOUSDT": {
@@ -12189,7 +12189,7 @@
       ],
       "volMedUsd": 70660.00003,
       "closesEndTs": 1796169600000,
-      "timestamp": 1796266330773.011,
+      "timestamp": 1796266439526.4082,
       "schemaVersion": 8
     },
     "ETHUSDT": {
@@ -13296,7 +13296,7 @@
       ],
       "volMedUsd": 593727306.144268,
       "closesEndTs": 1796169600000,
-      "timestamp": 1796266330773.011,
+      "timestamp": 1796266439526.4082,
       "schemaVersion": 8
     },
     "BTCUSDT": {
@@ -14403,7 +14403,7 @@
       ],
       "volMedUsd": 1276299073.5317917,
       "closesEndTs": 1796169600000,
-      "timestamp": 1796266330773.011,
+      "timestamp": 1796266439526.4082,
       "schemaVersion": 8
     }
   },
