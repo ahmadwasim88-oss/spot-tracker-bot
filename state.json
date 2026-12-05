@@ -1,10 +1,10 @@
 {
   "signals": {
     "EGLDUSDT": "WAIT",
-    "KAVAUSDT": "WAIT",
+    "KAVAUSDT": "ACCUMULATE",
     "AXSUSDT": "WAIT",
     "DOTUSDT": "WAIT",
-    "TFUELUSDT": "WAIT",
+    "TFUELUSDT": "AT RISK",
     "POLUSDT": "WAIT",
     "GRTUSDT": "WAIT",
     "AVAXUSDT": "WAIT",
@@ -14539,9 +14539,9 @@
   },
   "dataSource": "binance",
   "fx": {
-    "rate": 103.65,
-    "bank": 92.81,
-    "multiplier": 1.1168
+    "rate": 104.3,
+    "bank": 92.83,
+    "multiplier": 1.1236
   },
   "last_discovery": "2026-12-05"
 }
