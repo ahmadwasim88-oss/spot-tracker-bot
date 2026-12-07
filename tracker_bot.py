@@ -121,7 +121,8 @@ YEAR_TIER_ABS_CEIL_PCT  = -10
 ATH_TTL_S = 7 * 24 * 3600   # Binance weekly-history ATH/ATL is re-read at most weekly...
 ATH_REFRESH_TOL = 5e-4      # ...or sooner if a fresh 365-day daily extreme beats the stored one
 
-DISCOVER_TOP_N = 100            # top N Binance USDT pairs by 24h volume
+DISCOVER_TOP_N = 100            # top N coins by CoinGecko market cap (stablecoins out) that have a Binance USDT pair
+MCAP_FETCH_N = 250              # one CoinGecko call returns up to 250 ranks (same as Portfolio_Tracker.html)
 DISCOVER_MAX_TA_FETCHES = 100
 DISCOVERY_REPORT_SIGNALS = {"ACCUMULATE"}
 STABLECOIN_BASES = {
@@ -1163,11 +1164,12 @@ def change_message(cid, prev, new):
     )
 
 def candidate_discovery_message(candidates):
-    lines = [f"\U0001F50E <b>New Add Candidates (Top {DISCOVER_TOP_N} by Binance volume)</b>", "Outside your portfolio · matching ACCUMULATE\n"]
+    by_mcap = all(c.get("mcap_rank") for c in candidates)
+    lines = [f"\U0001F50E <b>New Add Candidates (Top {DISCOVER_TOP_N} by {'market cap' if by_mcap else 'Binance volume'})</b>", "Outside your portfolio · matching ACCUMULATE\n"]
     for coin in candidates:
         result = coin["result"]
         lines.append(
-            f"{SIGNAL_EMOJI.get(result['signal'], chr(0x26AA))} <b>{html.escape(coin['symbol'])}</b> · #{coin['rank']}\n"
+            f"{SIGNAL_EMOJI.get(result['signal'], chr(0x26AA))} <b>{html.escape(coin['symbol'])}</b> · {'mcap' if coin.get('mcap_rank') else 'vol'} #{coin.get('mcap_rank') or coin['rank']}\n"
             f"{fmt_inr(result['cmp'])} — <b>ADD {result['strength']}%</b>\n"
             f"{html.escape(result['reason'])}\n"
         )
@@ -1180,6 +1182,21 @@ def is_stablecoin_pair(base, t):
     px, hi, lo = _num(t.get("lastPrice")), _num(t.get("highPrice")), _num(t.get("lowPrice"))
     return bool(px and 0.97 <= px <= 1.03 and lo and lo > 0 and hi is not None and hi >= lo and (hi - lo) / px < 0.01)
 
+def fetch_mcap_ranks():
+    """{BASE: CoinGecko market-cap rank} for the top MCAP_FETCH_N coins, stablecoins removed. The rank is CoinGecko's
+    own, so dropping a stablecoin leaves a gap rather than shifting the others. None if unreachable -> volume order."""
+    rows = _fetch_json(f"https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&order=market_cap_desc&per_page={MCAP_FETCH_N}&page=1&sparkline=false", 10)
+    if not isinstance(rows, list):
+        return None
+    ranks = {}
+    for r in rows:
+        r = r or {}
+        base, rank = str(r.get("symbol") or "").upper(), _num(r.get("market_cap_rank"))
+        if not base or not rank or rank <= 0 or rank > MCAP_FETCH_N or base in ranks or base in STABLECOIN_BASES or base == "USDT":
+            continue  # sorted by mcap, so the first entry per symbol is the largest
+        ranks[base] = int(rank)
+    return ranks or None
+
 def run_candidate_discovery(state, macro_ta, rate, info):
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     if state.get("last_discovery") == today:
@@ -1190,7 +1207,8 @@ def run_candidate_discovery(state, macro_ta, rate, info):
         print("Candidate discovery skipped; Binance ticker/exchange-info fetch failed.")
         return False
 
-    # Stage 1: top N USDT pairs by 24h volume, stablecoins out, then the cheap prefilter
+    # Stage 1: top N by market cap (volume order if CoinGecko is unreachable), stablecoins out, then the cheap prefilter
+    mcap = fetch_mcap_ranks()
     matched = []
     for t in tickers:
         sym = t.get("symbol")
@@ -1199,10 +1217,13 @@ def run_candidate_discovery(state, macro_ta, rate, info):
         base = info[sym]["base"]
         if is_stablecoin_pair(base, t):
             continue
+        mcap_rank = mcap.get(base.upper()) if mcap else None
+        if mcap and (mcap_rank is None or mcap_rank > DISCOVER_TOP_N):
+            continue  # outside the mcap top N (or a stablecoin)
         md = normalize_ticker(t, rate, info[sym]["tick"])
         if md["total_volume"] and md["total_volume"] > 0:
-            matched.append({"id": sym, "symbol": base, "md": md})
-    matched.sort(key=lambda c: -c["md"]["total_volume"])
+            matched.append({"id": sym, "symbol": base, "md": md, "mcap_rank": mcap_rank})
+    matched.sort(key=(lambda c: c["mcap_rank"]) if mcap else (lambda c: -c["md"]["total_volume"]))
     for i, c in enumerate(matched):
         c["rank"] = i + 1
 
@@ -1243,7 +1264,7 @@ def run_candidate_discovery(state, macro_ta, rate, info):
         sig = classify_holding(c["id"], md, item, ta, macro_ta, None, rate)
         if sig.get("signal") in DISCOVERY_REPORT_SIGNALS:
             if sig["signal"] != (seen.get(c["id"]) or {}).get("signal"):
-                newly_qualified.append({"id": c["id"], "symbol": c["symbol"], "rank": c["rank"], "result": sig})
+                newly_qualified.append({"id": c["id"], "symbol": c["symbol"], "rank": c["rank"], "mcap_rank": c.get("mcap_rank"), "result": sig})
             seen[c["id"]] = {"signal": sig["signal"], "lastSeen": today}
 
     # Coins that left ACCUMULATE are cleared so they alert fresh if they qualify again later
