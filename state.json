@@ -14518,9 +14518,9 @@
   "discovery_candidates": {},
   "dataSource": "binance",
   "fx": {
-    "rate": 101.01,
-    "bank": 92.43,
-    "multiplier": 1.0928
+    "rate": 101.67,
+    "bank": 92.49,
+    "multiplier": 1.0993
   },
   "last_discovery": "2026-12-10"
 }
