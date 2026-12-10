@@ -31,18 +31,18 @@ STATE_SOURCE = "binance"  # bump when stored data/keys change so old state is re
 
 # Keys are Binance USDT symbols (the HTML tool's coin ids). Edit this dict to add/remove coins or change targets.
 PORTFOLIO = {
-    "EGLDUSDT":  {"symbol": "EGLD",  "target": 5016.65},
-    "KAVAUSDT":  {"symbol": "KAVA",  "target": 60.59},
-    "AXSUSDT":   {"symbol": "AXS",   "target": 1295.67},
-    "DOTUSDT":   {"symbol": "DOT",   "target": 1379.78},
-    "TFUELUSDT": {"symbol": "TFUEL", "target": 8.95},
-    "POLUSDT":   {"symbol": "POL",   "target": 98.5},
-    "GRTUSDT":   {"symbol": "GRT",   "target": 12.11},
-    "AVAXUSDT":  {"symbol": "AVAX",  "target": 6612.02},
-    "1INCHUSDT": {"symbol": "1INCH", "target": 64.6},
-    "ICPUSDT":   {"symbol": "ICP",   "target": 1765.6},
-    "XNOUSDT":   {"symbol": "XNO",   "target": 247.4},
-    "ETHUSDT":   {"symbol": "ETH",   "target": 431946},
+    "EGLDUSDT":  {"symbol": "EGLD",  "target": 3403.11},
+    "KAVAUSDT":  {"symbol": "KAVA",  "target": 52.96},
+    "AXSUSDT":   {"symbol": "AXS",   "target": 822.17},
+    "DOTUSDT":   {"symbol": "DOT",   "target": 989.69},
+    "TFUELUSDT": {"symbol": "TFUEL", "target": 6.46},
+    "POLUSDT":   {"symbol": "POL",   "target": 76.34},
+    "GRTUSDT":   {"symbol": "GRT",   "target": 9.56},
+    "AVAXUSDT":  {"symbol": "AVAX",  "target": 5606.23},
+    "1INCHUSDT": {"symbol": "1INCH", "target": 41.08},
+    "ICPUSDT":   {"symbol": "ICP",   "target": 1432.13},
+    "XNOUSDT":   {"symbol": "XNO",   "target": 144.51},
+    "ETHUSDT":   {"symbol": "ETH",   "target": 166465.13},
     "BTCUSDT":   {"symbol": "BTC",   "target": 11187013},
 }
 MACRO_ID = "BTCUSDT"  # used for relative-strength-vs-BTC; always fetched even if not held
