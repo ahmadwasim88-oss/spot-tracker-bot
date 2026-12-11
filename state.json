@@ -1,6 +1,6 @@
 {
   "signals": {
-    "EGLDUSDT": "AT RISK",
+    "EGLDUSDT": "WAIT",
     "KAVAUSDT": "WAIT",
     "AXSUSDT": "WAIT",
     "DOTUSDT": "WAIT",
@@ -8,7 +8,7 @@
     "POLUSDT": "WAIT",
     "GRTUSDT": "AT RISK",
     "AVAXUSDT": "WAIT",
-    "1INCHUSDT": "WAIT",
+    "1INCHUSDT": "AT RISK",
     "ICPUSDT": "WAIT",
     "XNOUSDT": "AT RISK",
     "ETHUSDT": "WAIT",
