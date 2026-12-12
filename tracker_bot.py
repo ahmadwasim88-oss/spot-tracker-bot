@@ -4,11 +4,14 @@ import os
 import time
 import math
 import html
+from urllib.parse import quote
 from datetime import datetime, timezone, timedelta
 
 # ── Config ────────────────────────────────────────────────────────
 TELEGRAM_TOKEN   = os.environ.get("TELEGRAM_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
+# Optional free CoinGecko Demo key (GitHub secret). Keyless works, but GitHub runners share IPs and CoinGecko often rate-limits them.
+COINGECKO_API_KEY = os.environ.get("COINGECKO_API_KEY", "")
 
 # Market data is Binance spot (USDT pairs), exactly as in Portfolio_Tracker.html. data-api.binance.vision is
 # listed first because GitHub-hosted runners are US-based and api.binance.com answers those with HTTP 451.
@@ -73,7 +76,8 @@ RSI_OVERSOLD   = 30  # fallback only
 RSI_OVERBOUGHT = 85  # fallback only
 TARGET_PROXIMITY_PCT = 3
 
-# Liquidity (all from Binance): 24h volume vs the coin's own 30-day median, absolute thinness, order-book spread
+# Liquidity: CoinGecko per-coin turnover and 7d-vs-own-median decide AT RISK; Binance gives the order book and EXIT's dead-volume
+# confirmation, and its own 24h volume rules are the fallback when CoinGecko is unreachable (same as Portfolio_Tracker.html)
 VOLUME_COLLAPSE_RATIO = 0.05   # 24h volume under 5% of its own 30-day median -> EXIT
 VOLUME_FADING_RATIO   = 0.15   # under 15% -> AT RISK
 VOLUME_CEIL_USDT      = 1_000_000  # at/above this much 24h volume a drop vs the median is a cool-off, never EXIT/AT RISK
@@ -83,6 +87,11 @@ ABSOLUTE_DEAD_VOLUME  = 100_000    # INR
 SPREAD_RISK_PCT       = 1.5
 SPREAD_EXIT_PCT       = 5.0
 SPREAD_MIN_TICKS      = 2
+VOL_EXIT_DAYS         = 3      # volume-based EXIT needs today AND this many consecutive closed days of dead Binance volume
+CG_TURNOVER_THIN, CG_TURNOVER_DEAD = 0.002, 0.0005  # global volume / market cap per day: thin -> AT RISK, dead -> EXIT-eligible
+CG_FADING_RATIO, CG_COLLAPSE_RATIO = 0.35, 0.10     # last-7-day median volume vs the coin's own prior median
+CG_HIST_TTL_S = 24 * 3600
+CG_HIST_GAP_S = 4              # pause between CoinGecko history calls (free-tier rate limit)
 
 TA_HISTORY_DAYS = 365
 TA_ALIGN_BUFFER_S = 15  # TA is treated stale once per UTC day, 15 s after 00:00 UTC (Binance daily candles close exactly then)
@@ -131,7 +140,7 @@ STABLECOIN_BASES = {
     "CZK", "COP",
 }
 
-TA_SCHEMA_VERSION = 8  # 8: Binance data layer (USDT series cached, INR derived each run), one 90d volatility window
+TA_SCHEMA_VERSION = 9  # 9: + last closed days' volume for the sustained-dead-volume EXIT check (8: Binance data layer, one 90d volatility window)
 
 _LAST_HTTP_ERR = None
 
@@ -522,12 +531,13 @@ def build_ta(series, rate):
     ta["closesEndTs"] = series.get("closesEndTs")
     apply_range_extremes(ta, closes, [h * rate for h in series["highsUsd"]], [l * rate for l in series["lowsUsd"]],
                          series.get("volMedUsd"))
+    ta["volLastUsd"] = series.get("volLastUsd")
     return ta
 
 # ── Data fetch: FX ────────────────────────────────────────────────
-def _fetch_json(url, timeout=7):
+def _fetch_json(url, timeout=7, headers=None):
     try:
-        r = requests.get(url, timeout=timeout)
+        r = requests.get(url, timeout=timeout, headers=headers)
         r.raise_for_status()
         return r.json()
     except Exception as e:
@@ -739,8 +749,138 @@ def fetch_ta_history(symbol):
         "highsUsd": [r10(k[2]) for k in usable],
         "lowsUsd": [r10(k[3]) for k in usable],
         "volMedUsd": vols[len(vols) // 2] if len(vols) >= 10 else None,  # coin's own 30-day median daily volume
+        "volLastUsd": [r10(v) for v in (_num(k[7]) for k in usable[-VOL_EXIT_DAYS:]) if v is not None],  # last closed days' volume
         "closesEndTs": usable[-1][0],
     }
+
+# ── Liquidity: CoinGecko per-coin history + one shared verdict (1:1 with Portfolio_Tracker.html) ──
+def _median(a):
+    x = sorted(a)
+    return x[len(x) // 2]
+
+def _cg_headers():
+    return {"x-cg-demo-api-key": COINGECKO_API_KEY} if COINGECKO_API_KEY else None
+
+def resolve_cg_ids(bases):
+    """{BASE: {"id", "vol", "mcap"}} from CoinGecko's markets endpoint: the top-250 call first, then `symbols` calls for the rest.
+    A symbol can belong to several coins; the best (lowest) market-cap rank wins. None if the first call failed (retry next run)."""
+    found, rank_of, wanted = {}, {}, set(bases)
+    def take(rows, names):
+        for r in rows:
+            r = r or {}
+            b, rk = str(r.get("symbol") or "").upper(), _num(r.get("market_cap_rank"))
+            if b in names and rk and rk > 0 and rk < rank_of.get(b, float("inf")):
+                rank_of[b] = rk
+                found[b] = {"id": r.get("id"), "vol": _num(r.get("total_volume")), "mcap": _num(r.get("market_cap"))}
+    rows = _fetch_json(f"https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&order=market_cap_desc&per_page={MCAP_FETCH_N}&page=1&sparkline=false", 10, _cg_headers())
+    if not isinstance(rows, list):
+        return None
+    take(rows, wanted)
+    missing = [b for b in bases if b not in found]
+    for i in range(0, len(missing), 50):
+        chunk = missing[i:i + 50]
+        time.sleep(CG_HIST_GAP_S)
+        rows = _fetch_json("https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&symbols=" + ",".join(quote(b.lower()) for b in chunk)
+                           + "&per_page=250&page=1&sparkline=false", 10, _cg_headers())
+        if not isinstance(rows, list):
+            break
+        take(rows, set(chunk))
+    return found
+
+def fetch_cg_history(cg_id):
+    """91 daily points of global volume and market cap; today's partial day dropped. None on any failure."""
+    j = _fetch_json(f"https://api.coingecko.com/api/v3/coins/{quote(str(cg_id))}/market_chart?vs_currency=usd&days=91&interval=daily", 15, _cg_headers())
+    if not isinstance(j, dict):
+        return None
+    def col(k):
+        pts = [_num(p[1]) for p in (j.get(k) or []) if isinstance(p, (list, tuple)) and len(p) > 1]
+        return [v for v in pts if v is not None][:-1]
+    v, m = col("total_volumes"), col("market_caps")
+    return {"v": [round(x) for x in v[-90:]] if len(v) >= 14 else [], "m": round(m[-1]) if m else 0}
+
+def refresh_cg_liq(state, bases):
+    """Per-coin CoinGecko liquidity cached in state.json for CG_HIST_TTL_S: one history call per coin per day, spaced out.
+    A failure (rate limit, offline) stops the batch and keeps the old entries until the next run."""
+    cache = state.setdefault("cg_liq", {})
+    for k in [k for k in cache if k not in bases]:
+        del cache[k]
+    now = time.time()
+    due = [b for b in bases if now - (cache.get(b) or {}).get("at", 0) >= CG_HIST_TTL_S]
+    if not due:
+        return False
+    need_id = [b for b in due if not (cache.get(b) or {}).get("id")]
+    found = resolve_cg_ids(need_id) if need_id else {}
+    if found is None:
+        print("CoinGecko market list unavailable — liquidity falls back to Binance volume rules this run.")
+        return False
+    changed, first = False, True
+    for b in due:
+        entry = cache.setdefault(b, {})
+        if b in found:
+            entry.update(found[b])
+        if not entry.get("id"):
+            entry["at"] = now  # not on CoinGecko under this symbol: don't ask again until tomorrow
+            changed = True
+            continue
+        if not first:
+            time.sleep(CG_HIST_GAP_S)
+        first = False
+        h = fetch_cg_history(entry["id"])
+        if h is None:
+            print(f"CoinGecko history unavailable for {b} — keeping previous values, retrying next run.")
+            break
+        entry.update(h)
+        entry["at"] = now
+        changed = True
+    return changed
+
+def cg_liquidity_of(entry):
+    """{turnover, rel} from one cached CoinGecko entry, or None: turnover = recent volume / market cap; rel = last-7-day median
+    volume vs the coin's own median over the days before them (needs ~4 weeks of history)."""
+    if not entry:
+        return None
+    v = entry.get("v") or []
+    recent, baseline, mcap = entry.get("vol"), None, entry.get("mcap")
+    if len(v) >= 14:  # no history yet -> today's figures give turnover only
+        recent = _median(v[-7:])
+        baseline = _median(v[:-7]) if len(v) >= 27 else None
+        mcap = entry.get("m") or mcap
+    if recent is None or recent < 0:
+        return None
+    return {"turnover": recent / mcap if (mcap and mcap > 0) else None, "rel": recent / baseline if (baseline and baseline > 0) else None}
+
+def volume_risk_flags(volume, vol_med_usd, rate):
+    """Binance-only volume flags: own 30-day median, thin floor, ceiling. The fallback when CoinGecko data is missing."""
+    has_rate = bool(rate and rate > 0)
+    vol_med_inr = vol_med_usd * rate if (vol_med_usd and vol_med_usd > 0 and has_rate) else None
+    vol_rel = volume / vol_med_inr if (volume is not None and vol_med_inr and vol_med_inr > 0) else None
+    thin = volume is not None and has_rate and volume < THIN_VOLUME_USDT * rate
+    below_ceil = volume is not None and (not has_rate or volume < VOLUME_CEIL_USDT * rate)
+    return {"volRel": vol_rel, "thin": thin, "belowCeil": below_ceil,
+            "risk": bool(thin or (vol_rel is not None and vol_rel < VOLUME_FADING_RATIO and below_ceil))}
+
+def liquidity_verdict(volume, ta, cg, rate):
+    """One liquidity read, one source per question. CoinGecko (any venue, per coin): is there a market (turnover) and is it
+    deteriorating (7d vs own median)? Binance: volume-based EXIT also needs today AND the last VOL_EXIT_DAYS closed days dead.
+    Without CoinGecko data it falls back to the Binance-only volume rules."""
+    ta = ta or {}
+    vf = volume_risk_flags(volume, ta.get("volMedUsd"), rate)
+    negligible = volume is not None and volume < ABSOLUTE_DEAD_VOLUME
+    dead_now = volume is not None and (negligible or (vf["volRel"] is not None and vf["volRel"] < VOLUME_COLLAPSE_RATIO and vf["belowCeil"]))
+    med_usd = ta.get("volMedUsd") or 0
+    def dead_day(v):
+        return (rate > 0 and v * rate < ABSOLUTE_DEAD_VOLUME) or (med_usd > 0 and v < VOLUME_COLLAPSE_RATIO * med_usd and v < VOLUME_CEIL_USDT)
+    days = ta.get("volLastUsd")
+    dead_days = sum(1 for v in days if dead_day(v)) if isinstance(days, list) else None
+    dead_streak = isinstance(days, list) and len(days) >= VOL_EXIT_DAYS and dead_days == len(days)
+    turnover, rel = (cg or {}).get("turnover"), (cg or {}).get("rel")
+    have_cg = turnover is not None or rel is not None
+    cg_dead = (turnover is not None and turnover < CG_TURNOVER_DEAD) or (rel is not None and rel < CG_COLLAPSE_RATIO)
+    cg_thin = (turnover is not None and turnover < CG_TURNOVER_THIN) or (rel is not None and rel < CG_FADING_RATIO)
+    return {**vf, "negligible": negligible, "deadNow": dead_now, "deadDays": dead_days, "deadStreak": dead_streak,
+            "haveCg": have_cg, "turnover": turnover, "rel": rel, "cgDead": cg_dead,
+            "risk": cg_thin if have_cg else vf["risk"],
+            "dead": bool(dead_now and dead_streak and not (have_cg and not cg_dead))}
 
 # ── Signal engine (1:1 with Portfolio_Tracker.html) ───────────────
 def year_high_drawdown(closes, cur, high_24h, low_24h, ath_value, ath_date, atl_value, atl_date, stored):
@@ -802,7 +942,7 @@ def pick_ref_window(cands, thr, is_low):
             best = c
     return best or (lst[0] if lst else None)
 
-def classify_holding(coin_id, md, item, ta, macro_ta, dca_log, rate):
+def classify_holding(coin_id, md, item, ta, macro_ta, dca_log, rate, cg=None):
     na = {"signal": "NA", "strength": 0, "cmp": None}
     if md is None:
         return {**na, "reason": "No market data yet for this coin."}
@@ -810,6 +950,8 @@ def classify_holding(coin_id, md, item, ta, macro_ta, dca_log, rate):
         return {**na, "reason": "Not found in the latest Binance market data — it may have been delisted, or the symbol no longer matches. Verify manually."}
 
     volume, cur = md.get("total_volume"), md.get("current_price")
+    if volume is None:
+        return {**na, "reason": "No volume data from Binance yet, so liquidity can't be judged. Verify manually."}
     low_24h, high_24h = md.get("low_24h"), md.get("high_24h")
     target = item.get("target")
 
@@ -844,15 +986,11 @@ def classify_holding(coin_id, md, item, ta, macro_ta, dca_log, rate):
     if ema_fs and ema_fl:
         sentiment = "Bullish" if ema_fs[-1] > ema_fl[-1] else ("Bearish" if ema_fs[-1] < ema_fl[-1] else "Mixed")
 
-    # Liquidity, all from Binance: 24h volume vs own 30-day median, absolute thinness, order-book spread
-    vol_med_inr = ta["volMedUsd"] * rate if (ta and (ta.get("volMedUsd") or 0) > 0 and rate and rate > 0) else None
-    no_trading_data = volume is None
-    vol_rel = volume / vol_med_inr if (not no_trading_data and vol_med_inr and vol_med_inr > 0) else None
-    thin_volume = (not no_trading_data) and rate > 0 and volume < THIN_VOLUME_USDT * rate
-    negligible_volume = (not no_trading_data) and volume < ABSOLUTE_DEAD_VOLUME
-    vol_below_ceil = (not no_trading_data) and (not rate > 0 or volume < VOLUME_CEIL_USDT * rate)
-    base_dead = no_trading_data or volume == 0 or negligible_volume or (vol_rel is not None and vol_rel < VOLUME_COLLAPSE_RATIO and vol_below_ceil)
-    base_at_risk = (not base_dead) and (thin_volume or (vol_rel is not None and vol_rel < VOLUME_FADING_RATIO and vol_below_ceil))
+    # Liquidity: CoinGecko turnover and 7d-vs-own-median (Binance volume rules only as a fallback), plus Binance spread and book health
+    liq = liquidity_verdict(volume, ta, cg, rate)
+    vol_rel, thin_volume, negligible_volume = liq["volRel"], liq["thin"], liq["negligible"]
+    base_dead = liq["dead"]
+    base_at_risk = (not base_dead) and liq["risk"]
     spread_pct, spread_ticks = md.get("spreadPct"), md.get("spreadTicks")
     spread_tick_ok = spread_ticks is None or spread_ticks > SPREAD_MIN_TICKS
     # One REST observation counts as a confirmed streak in the HTML tool (SPREAD_FLICKER_STREAK step), so no streak state is kept here
@@ -870,20 +1008,24 @@ def classify_holding(coin_id, md, item, ta, macro_ta, dca_log, rate):
 
     if dead_liquidity:
         signal = "EXIT"
-        strength = 90 if no_trading_data else 85 if spread_dead else max(60, min(95, math.floor(100 - ((vol_rel or 0) / VOLUME_COLLAPSE_RATIO) * 40 + 0.5)))
+        strength = 85 if spread_dead else max(60, min(95, math.floor(100 - ((vol_rel or 0) / VOLUME_COLLAPSE_RATIO) * 40 + 0.5)))
         if not base_dead and spread_dead:
             reason = ("Binance orderbook has no active bid or ask — trading may be halted or delisted. Verify manually."
                       if md.get("deadBook") else
                       f"Binance orderbook spread ({spread_txt_core}) is severely blown out — extreme slippage/liquidity exit risk.")
-        elif no_trading_data:
-            reason = "No volume data available — trading has likely stopped. Verify manually."
         elif negligible_volume:
-            reason = f"Volume ({fmt_inr(volume)}) is negligible. No real market to sell into."
+            reason = f"Volume ({fmt_inr(volume)}) is negligible and has been dead for {VOL_EXIT_DAYS} days{', and CoinGecko global volume is low too' if liq['haveCg'] and liq['cgDead'] else ''}. No real market to sell into."
         else:
-            reason = f"24h volume is only {vol_rel * 100:.2f}% of its own 30-day median — trading has dried up, there may be no real market left here."
+            reason = (f"24h volume is only {vol_rel * 100:.2f}% of its own 30-day median and the last {VOL_EXIT_DAYS} closed days were just as dead"
+                      f"{', with CoinGecko global volume low too' if liq['haveCg'] and liq['cgDead'] else ''} — trading has dried up, there may be no real market left here.")
     elif at_risk:
         signal, strength = "AT RISK", (55 if (spread_at_risk and not base_at_risk) else 50)
-        micro = ((f"Thin Binance volume ({fmt_inr(volume)} per 24h)" if thin_volume else f"Volume fading to {vol_rel * 100:.2f}% of its 30-day median") + " — liquidity risk") if base_at_risk else ""
+        if liq["haveCg"]:
+            core = (f"Thin market — only {liq['turnover'] * 100:.2f}% of its market cap trades per day" if (liq["turnover"] is not None and liq["turnover"] < CG_TURNOVER_THIN)
+                    else f"Global volume fading to {liq['rel'] * 100:.0f}% of its own median")
+        else:
+            core = f"Thin Binance volume ({fmt_inr(volume)} per 24h)" if thin_volume else f"Volume fading to {vol_rel * 100:.2f}% of its 30-day median"
+        micro = (core + " — liquidity risk") if base_at_risk else ""
         spread = f"Wide Binance orderbook spread ({spread_txt_core}) — thin liquidity / high slippage risk" if spread_at_risk else ""
         reason = f"{'. '.join(x for x in (micro, spread) if x)}. Not a place to add."
     elif ath_pct is not None:
@@ -1092,6 +1234,7 @@ def classify_holding(coin_id, md, item, ta, macro_ta, dca_log, rate):
         "gateHigh": gate_high, "gateHighWindow": gate_high_window,
         "high365": yr["high"] if yr else None, "drawdown365": yr["pct"] if yr else None,
         "volRel": vol_rel, "spreadPct": spread_pct,
+        "cgTurnover": liq["turnover"], "cgRel": liq["rel"],
     }
 
 # ── TA refresh (once/day, boundary-aligned like taBoundaryPassedSince) ──
@@ -1319,6 +1462,8 @@ def main():
 
     print("Refreshing TA (if stale)...")
     refresh_ta(state, all_ids, rate)
+    print("Refreshing CoinGecko liquidity (if stale)...")
+    refresh_cg_liq(state, [PORTFOLIO[c]["symbol"].upper() for c in ids])
     ta_cache, ath_cache = state["ta_cache"], state["ath_cache"]
     for s in all_ids:
         if not market[s].get("notFound"):
@@ -1329,7 +1474,8 @@ def main():
     tas = {s: build_ta(ta_cache.get(s), rate) for s in all_ids}
     macro_ta = tas.get(MACRO_ID)
     dca_log = state.get("dca_log", {})
-    results = {cid: classify_holding(cid, market.get(cid), PORTFOLIO[cid], tas.get(cid), macro_ta, dca_log, rate) for cid in ids}
+    results = {cid: classify_holding(cid, market.get(cid), PORTFOLIO[cid], tas.get(cid), macro_ta, dca_log, rate,
+                                 cg_liquidity_of(state["cg_liq"].get(PORTFOLIO[cid]["symbol"].upper()))) for cid in ids}
 
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     prev_signals = state.get("signals", {})
