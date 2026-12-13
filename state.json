@@ -14503,7 +14503,7 @@
       "binAtlUsd": 0.46,
       "binAtlDate": "2026-12-05",
       "binListDate": "2020-08-17",
-      "fetchedAt": 1796527528533.4326
+      "fetchedAt": 1797143708257.8188
     },
     "TFUELUSDT": {
       "binAthUsd": 0.67999,
@@ -14519,7 +14519,7 @@
       "binAtlUsd": 0.05532,
       "binAtlDate": "2026-12-05",
       "binListDate": "2024-09-09",
-      "fetchedAt": 1796527529850.9607
+      "fetchedAt": 1797143709537.0527
     },
     "GRTUSDT": {
       "binAthUsd": 2.88073,
@@ -14543,7 +14543,7 @@
       "binAtlUsd": 0.042,
       "binAtlDate": "2026-12-05",
       "binListDate": "2020-12-21",
-      "fetchedAt": 1796527531270.7402
+      "fetchedAt": 1797143710898.231
     },
     "ICPUSDT": {
       "binAthUsd": 2831.02,
@@ -14578,7 +14578,7 @@
       "fetchedAt": 1796969142244.0212
     }
   },
-  "last_daily": "2026-12-12",
+  "last_daily": "2026-12-13",
   "dca_log": {},
   "discovery_candidates": {},
   "dataSource": "binance",
