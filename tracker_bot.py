@@ -90,6 +90,7 @@ VOL_EXIT_DAYS         = 3      # volume-based EXIT needs today AND this many con
 CG_TURNOVER_THIN, CG_TURNOVER_DEAD = 0.002, 0.0005  # global volume / market cap per day: thin -> AT RISK, dead -> EXIT-eligible
 CG_FADING_RATIO, CG_COLLAPSE_RATIO = 0.35, 0.10     # last-7-day median volume vs the coin's own prior median
 CG_HIST_TTL_S = 24 * 3600
+CG_LIQ_SCHEMA = 2              # 2: entries also hold supply, FDV and ATH (older entries are refreshed once)
 CG_HIST_GAP_S = 2.2 if COINGECKO_API_KEY else 4  # pause between CoinGecko history calls: a Demo key allows 30/min, keyless ~15
 
 TA_HISTORY_DAYS = 365
@@ -752,6 +753,31 @@ def fetch_ta_history(symbol):
         "closesEndTs": usable[-1][0],
     }
 
+# ── CoinGecko extras for the digest: supply / target facts (same facts as the HTML popup) ──
+def fmt_usd(n):
+    if not n or n <= 0:
+        return "—"
+    return f"${n / 1e12:.2f}T" if n >= 1e12 else f"${n / 1e9:.1f}B" if n >= 1e9 else f"${n / 1e6:.0f}M" if n >= 1e6 else f"${n:,.0f}"
+
+def supply_note(entry, cmp_inr, target_inr, rate):
+    """Short heads-up when a coin is diluted or its target is beyond its all-time-high price; "" otherwise."""
+    e = entry or {}
+    cap = e.get("max") or e.get("total")
+    circ_pct = e["circ"] / cap if (cap and e.get("circ")) else None
+    fdv_x = e["fdv"] / e["mcap"] if (e.get("fdv") and e.get("mcap")) else None
+    mult = target_inr / cmp_inr if (cmp_inr and target_inr) else None
+    tgt_vs_ath = (target_inr / rate) / e["ath"] if (target_inr and rate and e.get("ath")) else None
+    notes = []
+    if circ_pct is not None and circ_pct < 0.5:
+        notes.append(f"only {circ_pct * 100:.0f}% of supply circulating")
+    if fdv_x is not None and fdv_x > 2:
+        notes.append(f"FDV {fdv_x:.1f}x market cap")
+    if tgt_vs_ath is not None and tgt_vs_ath > 1:
+        notes.append(f"target is {tgt_vs_ath * 100:.0f}% of its all-time-high price")
+    if notes and e.get("mcap") and mult:
+        notes.append(f"target needs ~{fmt_usd(e['mcap'] * mult)} market cap")
+    return " · ".join(notes)
+
 # ── Liquidity: CoinGecko per-coin history + one shared verdict (1:1 with Portfolio_Tracker.html) ──
 def _median(a):
     x = sorted(a)
@@ -770,7 +796,9 @@ def resolve_cg_ids(bases):
             b, rk = str(r.get("symbol") or "").upper(), _num(r.get("market_cap_rank"))
             if b in names and rk and rk > 0 and rk < rank_of.get(b, float("inf")):
                 rank_of[b] = rk
-                found[b] = {"id": r.get("id"), "vol": _num(r.get("total_volume")), "mcap": _num(r.get("market_cap"))}
+                found[b] = {"id": r.get("id"), "vol": _num(r.get("total_volume")), "mcap": _num(r.get("market_cap")),
+                            "circ": _num(r.get("circulating_supply")), "total": _num(r.get("total_supply")), "max": _num(r.get("max_supply")),
+                            "fdv": _num(r.get("fully_diluted_valuation")), "ath": _num(r.get("ath")), "ath_date": r.get("ath_date")}
     rows = _fetch_json(f"https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&order=market_cap_desc&per_page={MCAP_FETCH_N}&page=1&sparkline=false", 10, _cg_headers())
     if not isinstance(rows, list):
         return None
@@ -804,10 +832,12 @@ def refresh_cg_liq(state, bases):
     for k in [k for k in cache if k not in bases]:
         del cache[k]
     now = time.time()
-    due = [b for b in bases if now - (cache.get(b) or {}).get("at", 0) >= CG_HIST_TTL_S]
+    def stale(e): return now - (e or {}).get("at", 0) >= CG_HIST_TTL_S
+    def old_schema(e): return (e or {}).get("sv") != CG_LIQ_SCHEMA
+    due = [b for b in bases if stale(cache.get(b)) or old_schema(cache.get(b))]
     if not due:
         return False
-    need_id = [b for b in due if not (cache.get(b) or {}).get("id")]
+    need_id = [b for b in due if not (cache.get(b) or {}).get("id") or old_schema(cache.get(b))]
     found = resolve_cg_ids(need_id) if need_id else {}
     if found is None:
         print("CoinGecko market list unavailable — liquidity falls back to Binance volume rules this run.")
@@ -817,9 +847,13 @@ def refresh_cg_liq(state, bases):
         entry = cache.setdefault(b, {})
         if b in found:
             entry.update(found[b])
-        if not entry.get("id"):
-            entry["at"] = now  # not on CoinGecko under this symbol: don't ask again until tomorrow
+            entry["sv"] = CG_LIQ_SCHEMA
             changed = True
+        if not entry.get("id"):
+            entry["at"], entry["sv"] = now, CG_LIQ_SCHEMA  # not on CoinGecko under this symbol: don't ask again until tomorrow
+            changed = True
+            continue
+        if not stale(entry):
             continue
         if not first:
             time.sleep(CG_HIST_GAP_S)
@@ -1278,11 +1312,14 @@ def refresh_ta(state, symbols, rate):
     return updated
 
 # ── Message builders ──────────────────────────────────────────────
-def digest_message(results, header="Portfolio Signal Digest"):
+def digest_message(results, header="Portfolio Signal Digest", cg_state=None, rate=None):
     lines = [f"\U0001F4CA <b>{header}</b>\n"]
     for cid, r in results.items():
         emoji = SIGNAL_EMOJI.get(r["signal"], "\u26AA")
         lines.append(f"{emoji} <b>{PORTFOLIO[cid]['symbol']}</b> {fmt_inr(r['cmp'])} — {r['signal']} ({r['strength']}%)")
+        note = supply_note((cg_state or {}).get(PORTFOLIO[cid]["symbol"].upper()), r.get("cmp"), PORTFOLIO[cid].get("target"), rate)
+        if note:
+            lines.append(f"    \u26A0 {html.escape(note)}")
     return "\n".join(lines)
 
 def change_message(cid, prev, new):
@@ -1476,7 +1513,7 @@ def main():
     undelivered = set()  # coins whose change alert failed to send: their old stored signal is kept so it re-sends next run
     if migrated:
         # first run on Binance data: signals were just rebuilt from scratch, so report them once instead of as 13 changes
-        if send_telegram(digest_message(results, "Tracker bot now runs on Binance data — current signals")):
+        if send_telegram(digest_message(results, "Tracker bot now runs on Binance data — current signals", state["cg_liq"], rate)):
             state["last_daily"] = today
     else:
         for cid, r in results.items():
@@ -1489,7 +1526,7 @@ def main():
                 print(f"Signal change: {PORTFOLIO[cid]['symbol']} {prev_signals.get(cid)} -> {r['signal']}")
         hour = datetime.now(timezone.utc).hour
         if state.get("last_daily") != today and hour >= 3:  # once per UTC day, at the first run after 03:00 (a late cron run no longer skips the day)
-            if send_telegram(digest_message(results)):
+            if send_telegram(digest_message(results, cg_state=state["cg_liq"], rate=rate)):
                 state["last_daily"] = today
                 print("Daily digest sent.")
     state["signals"] = {cid: (prev_signals.get(cid) if cid in undelivered else r["signal"]) for cid, r in results.items()}
