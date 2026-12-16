@@ -76,6 +76,8 @@ RSI_PERIOD     = 14
 RSI_OVERSOLD   = 30  # fallback only
 RSI_OVERBOUGHT = 85  # fallback only
 TARGET_PROXIMITY_PCT = 3
+EXECUTION_FILL_INR = 1000.0
+BINANCE_DEPTH_LIMIT = 100
 
 # Liquidity risk has one source per question and no fallback rule. Market (CoinGecko, any venue, per coin): turnover and the last 7 days
 # against the coin's own median decide AT RISK. Binance supplies the order book and the hard dead-volume confirmation EXIT needs.
@@ -701,6 +703,40 @@ def fetch_tickers(symbols=None):
         out.extend(data)
     return None if (failed and not out) else out
 
+def fetch_binance_ask_fill_inr(symbol, rate, budget_inr=EXECUTION_FILL_INR):
+    """Return the VWAP needed to buy exactly budget_inr using Binance spot asks, converted to INR.
+
+    None means the book was unavailable, malformed, or did not contain enough ask liquidity to fill
+    the full INR budget. A best-ask quote is never substituted for a depth-based fill.
+    """
+    if not symbol or not rate or rate <= 0 or not budget_inr or budget_inr <= 0:
+        return None
+    book = binance_get("/api/v3/depth", {"symbol": symbol, "limit": BINANCE_DEPTH_LIMIT})
+    asks = book.get("asks") if isinstance(book, dict) else None
+    if not isinstance(asks, list) or not asks:
+        return None
+    remaining_usdt = budget_inr / rate
+    total_qty = 0.0
+    total_quote = 0.0
+    for level in asks:
+        if not isinstance(level, (list, tuple)) or len(level) < 2:
+            return None
+        price, quantity = _num(level[0]), _num(level[1])
+        if price is None or quantity is None or price <= 0 or quantity <= 0:
+            return None
+        available_quote = price * quantity
+        take_quote = min(remaining_usdt, available_quote)
+        take_qty = take_quote / price
+        total_qty += take_qty
+        total_quote += take_quote
+        remaining_usdt -= take_quote
+        if remaining_usdt <= max(1e-12, budget_inr / rate * 1e-10):
+            if total_qty <= 0:
+                return None
+            return (total_quote / total_qty) * rate
+    return None
+
+
 def normalize_ticker(t, rate, tick_size=None):
     """One normaliser for portfolio coins AND Discover candidates (as in the HTML tool). INR = USDT x rate."""
     def inr(k):
@@ -1234,9 +1270,10 @@ def classify_holding(coin_id, md, item, ta, macro_ta, dca_log, rate, cg=None):
             rel_bonus = max(REL_STRENGTH_MIN_BONUS, min(REL_STRENGTH_MAX_BONUS, rel_strength / REL_STRENGTH_SCALE))
             rel_note = f" {'Outperforming' if rel_strength > 0 else 'Underperforming'} BTC ({rel_strength:+.2f}pp over {REL_STRENGTH_WINDOW_DAYS}d) — {'capital may already be rotating in.' if rel_strength > 0 else 'weight this accordingly.'}"
 
-        if ta and ta.get("rollingLow") is not None and gate_low and gate_low > 0 and cur is not None:
+        ask_fill_inr = md.get("askFillInr")
+        if ta and ta.get("rollingLow") is not None and gate_low and gate_low > 0 and cur is not None and ask_fill_inr is not None:
             add_reason_shown = True
-            above_low = (cur - gate_low) / gate_low * 100
+            above_low = (ask_fill_inr - gate_low) / gate_low * 100
             near_low_pct = ta.get("nearLowThresholdPct", DCA_DIP_NEAR_PCT)
             near_low = above_low <= near_low_pct
             rsi_threshold = ta.get("rsiOversoldThreshold", RSI_OVERSOLD)
@@ -1267,11 +1304,14 @@ def classify_holding(coin_id, md, item, ta, macro_ta, dca_log, rate, cg=None):
                 reason = f"{depth:.2f}% below ATH{yr_note}, near its {gate_window}d low, but RSI ({f2(live_rsi)}) hasn't reached this coin's own oversold zone (≤{rsi_threshold:.2f}) yet."
             else:
                 reason = f"{depth:.2f}% below ATH{yr_note}, but {abs(above_low):.2f}% {'above' if above_low >= 0 else 'below'} its {gate_window}d low — outside this coin's own ≤{near_low_pct:.2f}% near-low band."
+        elif ta and ta.get("rollingLow") is not None and gate_low and gate_low > 0 and cur is not None and md.get("askFillInr") is None:
+            reason = "The Binance ask-side order book could not establish a complete ₹1,000 buy fill, so 90-day-low proximity is unverified."
         else:
             reason = "Not enough price history loaded yet to judge proximity to its recent-range low."
 
     # ── Swing trim: which question applies (add or trim) is decided first from the plain 90d range ──
-    d_to_low = (cur - effective_low) / cur if (effective_low is not None and cur) else None
+    ask_fill_for_range = md.get("askFillInr")
+    d_to_low = (ask_fill_for_range - effective_low) / ask_fill_for_range if (effective_low is not None and ask_fill_for_range and ask_fill_for_range > 0) else None
     d_to_high = (effective_high - cur) / cur if (effective_high is not None and cur) else None
     lean = "swing" if (d_to_low is not None and d_to_high is not None and d_to_high < d_to_low) else "add"
     swing_high, swing_window = (gate_high if gate_high is not None else effective_high), gate_high_window
@@ -1316,6 +1356,7 @@ def classify_holding(coin_id, md, item, ta, macro_ta, dca_log, rate, cg=None):
 
     return {
         "signal": signal, "strength": strength, "reason": reason, "cmp": cur,
+        "askFillInr": md.get("askFillInr"), "askFillBudgetInr": EXECUTION_FILL_INR,
         "athPct": ath_pct, "rsi": live_rsi, "sentiment": sentiment, "relStrengthVsBtc": rel_strength,
         "dcaGapPct": dca_gap_pct, "dcaRequiredGapPct": dca_required_gap_pct, "nextDcaPrice": next_dca_price,
         "rsiOversoldThreshold": os_thr, "rsiOverboughtThreshold": ob_thr,
@@ -1506,6 +1547,7 @@ def run_candidate_discovery(state, macro_ta, rate, info):
             failed_candidates.append(c["id"])
             continue
         md, item = c["md"], {"symbol": c["symbol"], "target": None}
+        md["askFillInr"] = fetch_binance_ask_fill_inr(c["id"], rate)
         if ta["rsi"] is not None and ta["rsi"] <= ta.get("rsiOversoldThreshold", RSI_OVERSOLD):
             md.update(resolve_ath_atl(ensure_ath_atl(ath_scratch, c["id"], series), md["current_price"], rate))
         sig = classify_holding(c["id"], md, item, ta, macro_ta, None, rate, cg_liquidity_of(markets.get(c["symbol"].upper())))
@@ -1572,6 +1614,10 @@ def main():
     by_sym = {t["symbol"]: t for t in tickers if t.get("symbol")}
     market = {s: normalize_ticker(by_sym[s], rate, ((info or {}).get(s) or {}).get("tick")) if s in by_sym else {"notFound": True}
               for s in all_ids}
+    print("Fetching Binance ask-side depth for ₹1,000 execution fills...")
+    for s in ids:
+        if not market[s].get("notFound"):
+            market[s]["askFillInr"] = fetch_binance_ask_fill_inr(s, rate)
 
     print("Refreshing TA (if stale)...")
     refresh_ta(state, all_ids, rate)
