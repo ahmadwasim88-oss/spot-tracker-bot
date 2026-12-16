@@ -23,7 +23,7 @@ BINANCE_HOSTS = [
 ]
 # INR price = Binance USDT price x effective USDT/INR rate. The rate is the exchange USDT/INR published by the
 # Crypto-tools JSON (what the HTML auto-syncs to); the bank USD/INR rate is only the anchor/fallback.
-USDT_INR_JSON_URL = "https://usdt-inr-proxy.waseem-ah-zaki.workers.dev/usdt-inr.json"
+USDT_INR_TICKER_URL = "https://usdt-inr-proxy.waseem-ah-zaki.workers.dev/coindcx-ticker"
 BANK_FX_SOURCES = [
     ("https://api.frankfurter.dev/v2/rate/usd/inr", lambda j: j.get("rate")),
     ("https://open.er-api.com/v6/latest/USD", lambda j: (j.get("rates") or {}).get("INR")),
@@ -589,8 +589,12 @@ def resolve_fx(state):
         if v and v > 0:
             bank = v
             break
-    j = _fetch_json(f"{USDT_INR_JSON_URL}?_={int(time.time())}")
-    reading = _num(j.get("usdtInr")) if isinstance(j, dict) else None
+    tickers = _fetch_json(f"{USDT_INR_TICKER_URL}?_={int(time.time())}")
+    usdt_pair = next((t for t in tickers if isinstance(t, dict) and str(t.get("market", "")).upper() == "USDTINR"), None) if isinstance(tickers, list) else None
+    reading = _num(usdt_pair.get("last_price")) if isinstance(usdt_pair, dict) else None
+    if reading is not None and not 50 <= reading <= 300:
+        print(f"Ignoring implausible CoinDCX USDTINR ticker rate: {reading}")
+        reading = None
     ref_bank = bank or _num(fx.get("bank"))
     if reading and reading > 0 and ref_bank and FX_PLAUSIBLE_RATIO[0] <= reading / ref_bank <= FX_PLAUSIBLE_RATIO[1]:
         rate, source, mult = reading, "exchange", reading / ref_bank
