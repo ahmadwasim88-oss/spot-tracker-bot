@@ -7,23 +7,22 @@ on:
   push:
     branches: [main]
 
-# Serialize scans so they do not read and overwrite the same state.json concurrently. GitHub Actions keeps
-# one pending run per concurrency group; a newer pending run can replace an older pending run.
 concurrency:
   group: spot-tracker-bot
   cancel-in-progress: false
 
 permissions:
-  contents: write   # needed to commit state.json back
+  contents: write
 
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 15   # a normal run is ~1-2 min; this only stops a hung API call from running for hours
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+          ref: main
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -38,29 +37,72 @@ jobs:
 
       - name: Run bot
         env:
-          TELEGRAM_TOKEN:     ${{ secrets.TELEGRAM_TOKEN }}
-          TELEGRAM_CHAT_ID:   ${{ secrets.TELEGRAM_CHAT_ID }}
-          COINGECKO_API_KEY:  ${{ secrets.COINGECKO_API_KEY }}   # optional free Demo key; empty = keyless
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          COINGECKO_API_KEY: ${{ secrets.COINGECKO_API_KEY }}
         run: python tracker_bot.py
 
-      - name: Save state
+      - name: Save state without losing manual DCA entries
+        env:
+          BOT_STATE_SNAPSHOT: ${{ runner.temp }}/bot-state.json
         run: |
           git config user.name "Spot Tracker Bot"
           git config user.email "bot@spottracker.com"
-          git add state.json
-          if git diff --staged --quiet; then
-            echo "No state change"
-            exit 0
-          fi
-          git commit -m "Update state [skip ci]"
-          # Rebase onto concurrent changes. If state.json has a real same-line conflict (for example,
-          # a manual DCA edit), fail safely rather than choosing one side and silently discarding data.
-          for i in 1 2 3; do
-            if git pull --rebase origin main && git push; then
+          cp state.json "$BOT_STATE_SNAPSHOT"
+          for i in 1 2 3 4 5; do
+            git fetch origin main
+            git reset --hard origin/main
+            python - "$BOT_STATE_SNAPSHOT" state.json <<'PY'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          bot_path = Path(sys.argv[1])
+          remote_path = Path(sys.argv[2])
+
+          with bot_path.open(encoding="utf-8") as f:
+              bot_state = json.load(f)
+          if not isinstance(bot_state, dict):
+              raise SystemExit("Bot state is not a JSON object; refusing to save.")
+
+          if remote_path.exists():
+              with remote_path.open(encoding="utf-8") as f:
+                  remote_state = json.load(f)
+          else:
+              remote_state = {}
+          if not isinstance(remote_state, dict):
+              raise SystemExit("Remote state is not a JSON object; refusing to overwrite it.")
+
+          remote_dca = remote_state.get("dca_log", bot_state.get("dca_log", {}))
+          bot_dca = bot_state.get("dca_log", {})
+          if not isinstance(remote_dca, dict) or not isinstance(bot_dca, dict):
+              raise SystemExit("DCA history is not a JSON object; refusing to overwrite it.")
+
+          merged_state = dict(remote_state)
+          merged_state.update(bot_state)
+          merged_state["dca_log"] = remote_dca
+
+          temp_path = remote_path.with_name(".state-merged.tmp")
+          with temp_path.open("w", encoding="utf-8") as f:
+              json.dump(merged_state, f, indent=2)
+              f.write("\n")
+              f.flush()
+              os.fsync(f.fileno())
+          os.replace(temp_path, remote_path)
+          PY
+            git add state.json
+            if git diff --cached --quiet; then
+              echo "No state change to commit"
               exit 0
             fi
-            git rebase --abort 2>/dev/null || true
-            sleep 5
+            git commit -m "Update state [skip ci]"
+            if git push origin HEAD:main; then
+              echo "State saved successfully"
+              exit 0
+            fi
+            echo "Push attempt $i failed; fetching the newest main branch and merging state again"
+            sleep 3
           done
-          echo "Could not push state.json after 3 attempts"
+          echo "Could not push state.json after 5 attempts"
           exit 1
