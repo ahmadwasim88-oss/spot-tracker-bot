@@ -10,7 +10,7 @@
     "AVAXUSDT": "WAIT",
     "1INCHUSDT": "WAIT",
     "ICPUSDT": "ACCUMULATE",
-    "XNOUSDT": "WAIT",
+    "XNOUSDT": "ACCUMULATE",
     "ETHUSDT": "WAIT",
     "BTCUSDT": "WAIT"
   },
@@ -14592,9 +14592,9 @@
   },
   "dataSource": "binance",
   "fx": {
-    "rate": 100.76,
+    "rate": 101.41,
     "bank": 92.03,
-    "multiplier": 1.095694,
+    "multiplier": 1.102642,
     "lastSuccessAt": 1797432628.7815027
   },
   "last_discovery": "2026-12-16",
