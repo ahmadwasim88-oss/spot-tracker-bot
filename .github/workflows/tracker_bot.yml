@@ -7,8 +7,8 @@ on:
   push:
     branches: [main]
 
-# Never run two scans at once: overlapping runs (a push landing near a cron tick) would both read the
-# same state.json and race to write it back. Queue instead of cancelling so no run is lost mid-save.
+# Serialize scans so they do not read and overwrite the same state.json concurrently. GitHub Actions keeps
+# one pending run per concurrency group; a newer pending run can replace an older pending run.
 concurrency:
   group: spot-tracker-bot
   cancel-in-progress: false
@@ -33,6 +33,9 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      - name: Validate Python syntax
+        run: python -m py_compile tracker_bot.py
+
       - name: Run bot
         env:
           TELEGRAM_TOKEN:     ${{ secrets.TELEGRAM_TOKEN }}
@@ -50,17 +53,10 @@ jobs:
             exit 0
           fi
           git commit -m "Update state [skip ci]"
-          # Commit first, then rebase onto whatever landed meanwhile. In a rebase, "theirs" is the commit
-          # being replayed (ours), so -X theirs keeps this run's state.json on any conflict instead of
-          # leaving conflict markers in the file.
-          # First a plain rebase: edits made on GitHub meanwhile (e.g. a dca_log entry) are kept whenever they touch
-          # different lines of state.json. Only on a real same-line conflict fall back to -X theirs.
+          # Rebase onto concurrent changes. If state.json has a real same-line conflict (for example,
+          # a manual DCA edit), fail safely rather than choosing one side and silently discarding data.
           for i in 1 2 3; do
             if git pull --rebase origin main && git push; then
-              exit 0
-            fi
-            git rebase --abort 2>/dev/null || true
-            if git pull --rebase -X theirs origin main && git push; then
               exit 0
             fi
             git rebase --abort 2>/dev/null || true
