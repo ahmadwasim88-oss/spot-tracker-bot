@@ -9,8 +9,8 @@
     "GRTUSDT": "WAIT",
     "AVAXUSDT": "WAIT",
     "1INCHUSDT": "WAIT",
-    "ICPUSDT": "ACCUMULATE",
-    "XNOUSDT": "ACCUMULATE",
+    "ICPUSDT": "WAIT",
+    "XNOUSDT": "WAIT",
     "ETHUSDT": "WAIT",
     "BTCUSDT": "WAIT"
   },
@@ -14595,7 +14595,7 @@
     "rate": 101.41,
     "bank": 92.03,
     "multiplier": 1.102642,
-    "lastSuccessAt": 1797432628.7815027
+    "lastSuccessAt": 1797462705.4734125
   },
   "last_discovery": "2026-12-16",
   "cg_liq": {
