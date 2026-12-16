@@ -4,6 +4,7 @@ import os
 import time
 import math
 import html
+import tempfile
 from urllib.parse import quote
 from datetime import datetime, timezone, timedelta
 
@@ -89,6 +90,7 @@ SPREAD_MIN_TICKS      = 2
 VOL_EXIT_DAYS         = 3      # volume-based EXIT needs today AND this many consecutive closed days of dead Binance volume
 CG_TURNOVER_THIN, CG_TURNOVER_DEAD = 0.002, 0.0005  # global volume / market cap per day: thin -> AT RISK, dead -> EXIT-eligible
 CG_FADING_RATIO, CG_COLLAPSE_RATIO = 0.35, 0.10     # last-7-day median volume vs the coin's own prior median
+CG_FADING_CEIL_USD = 5_000_000
 CG_HIST_TTL_S = 24 * 3600
 CG_LIQ_SCHEMA = 2              # 2: entries also hold supply, FDV and ATH (older entries are refreshed once)
 CG_HIST_GAP_S = 2.2 if COINGECKO_API_KEY else 4  # pause between CoinGecko history calls: a Demo key allows 30/min, keyless ~15
@@ -128,6 +130,10 @@ YEAR_TIER_ABS_FLOOR_PCT = -80
 YEAR_TIER_ABS_CEIL_PCT  = -10
 
 ATH_TTL_S = 7 * 24 * 3600   # Binance weekly-history ATH/ATL is re-read at most weekly...
+ATH_MAX_STALE_S = 30 * 24 * 3600  # Older fallback extremes are not used for signals after repeated refresh failures.
+FX_MAX_STALE_S = 24 * 3600
+FX_STAMP_REFRESH_S = 6 * 3600
+CG_MAX_STALE_S = 72 * 3600
 ATH_REFRESH_TOL = 5e-4      # ...or sooner if a fresh 365-day daily extreme beats the stored one
 
 DISCOVER_TOP_N = 100            # top N coins by CoinGecko market cap (stablecoins out) that have a Binance USDT pair
@@ -167,11 +173,10 @@ def _telegram_chunks(msg, limit=TELEGRAM_MAX_CHARS):
     return chunks or [""]
 
 def send_telegram(msg):
-    """True when the message was delivered (or Telegram is not configured, so state is never frozen on a dry run);
-    False when delivery failed, so the caller can retry on the next run instead of losing the alert."""
+    """Return True only when every message chunk was delivered successfully."""
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
-        print("Telegram credentials missing; skipping message.")
-        return True
+        print("Telegram credentials missing; message was not delivered.")
+        return False
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     ok = True
     for chunk in _telegram_chunks(msg):
@@ -202,11 +207,34 @@ def load_state():
         raise StateCorrupt(f"{type(e).__name__}: {e}")
     if not isinstance(state, dict):
         raise StateCorrupt("top level is not an object")
+    for key in ("signals", "ta_cache", "ath_cache", "dca_log", "cg_liq", "fx", "discovery_candidates"):
+        if key in state and not isinstance(state[key], dict):
+            raise StateCorrupt(f"{key} is not an object")
     return state
 
 def save_state(s):
-    with open(STATE_FILE, "w") as f:
-        json.dump(s, f, indent=2)
+    directory = os.path.dirname(os.path.abspath(STATE_FILE))
+    fd, temp_path = tempfile.mkstemp(prefix=".state-", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(s, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp_path, STATE_FILE)
+        try:
+            dir_fd = os.open(directory, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+    except Exception:
+        try:
+            os.unlink(temp_path)
+        except OSError:
+            pass
+        raise
 
 def migrate_state(state):
     """State written by the CoinGecko version is keyed by CoinGecko ids and holds INR series; neither is
@@ -519,10 +547,17 @@ def audit_ta(ta):
     return all(v is None or math.isfinite(v) for v in fields)
 
 def build_ta(series, rate):
-    """ONE function turning a cached USDT daily series into the INR indicator set used by every signal. The cache
-    holds USDT values; converting at the current effective rate on each run means a changed USDT/INR rate can
-    never leave stale-rate INR figures behind (the HTML tool rescales its caches for the same reason)."""
+    """Build INR indicators only from valid, sufficiently fresh Binance daily history."""
     if not series or not (rate and rate > 0):
+        return None
+    end_ts = _num(series.get("closesEndTs"))
+    now_ms = time.time() * 1000
+    if end_ts is None or end_ts <= 0 or now_ms - end_ts > TA_MAX_DATA_AGE_MS or end_ts - now_ms > 5 * 60 * 1000:
+        return None
+    required = ("closesUsd", "highsUsd", "lowsUsd")
+    if any(not isinstance(series.get(k), list) or not series.get(k) for k in required):
+        return None
+    if not (len(series["closesUsd"]) == len(series["highsUsd"]) == len(series["lowsUsd"])):
         return None
     closes = [c * rate for c in series["closesUsd"]]
     ta = compute_ta_from_closes(closes)
@@ -545,8 +580,7 @@ def _fetch_json(url, timeout=7, headers=None):
         return None
 
 def resolve_fx(state):
-    """(effective USDT/INR rate, source). Exchange reading (Crypto-tools JSON) when reachable and plausible vs the
-    bank rate; otherwise bank rate x the last good multiplier; otherwise the last stored rate."""
+    """Resolve USDT/INR from live feeds; use stored data only for up to FX_MAX_STALE_S."""
     fx = state.setdefault("fx", {})
     bank = None
     for url, pick in BANK_FX_SOURCES:
@@ -557,19 +591,34 @@ def resolve_fx(state):
             break
     j = _fetch_json(f"{USDT_INR_JSON_URL}?_={int(time.time())}")
     reading = _num(j.get("usdtInr")) if isinstance(j, dict) else None
-    ref_bank = bank or fx.get("bank")
+    ref_bank = bank or _num(fx.get("bank"))
     if reading and reading > 0 and ref_bank and FX_PLAUSIBLE_RATIO[0] <= reading / ref_bank <= FX_PLAUSIBLE_RATIO[1]:
         rate, source, mult = reading, "exchange", reading / ref_bank
     elif bank:
-        rate, source, mult = bank * (fx.get("multiplier") or 1), "bank", fx.get("multiplier")
-    elif fx.get("rate"):
-        return fx["rate"], "stored"
+        mult = _num(fx.get("multiplier")) or 1.0
+        rate, source = bank * mult, "bank"
     else:
+        stored_rate = _num(fx.get("rate"))
+        last_success = _num(fx.get("lastSuccessAt"))
+        age = time.time() - last_success if last_success else float("inf")
+        if stored_rate and stored_rate > 0 and 0 <= age <= FX_MAX_STALE_S:
+            return stored_rate, "stored"
+        if stored_rate:
+            print(f"Stored USDT/INR rate expired ({age / 3600:.1f}h old); refusing stale conversion.")
         return None, None
-    # The stored figures are only a fallback for a run where both FX feeds are down, so they are rewritten on a
-    # meaningful move only (otherwise state.json would be committed on every run as the rate ticks).
-    if mult and ref_bank and (not fx.get("rate") or abs(rate / fx["rate"] - 1) >= 0.005):
-        fx.update(rate=round(rate, 2), bank=round(ref_bank, 2), multiplier=round(mult, 4))
+    now = time.time()
+    old_rate = _num(fx.get("rate"))
+    if old_rate is None or old_rate <= 0 or abs(rate / old_rate - 1) >= 0.005:
+        fx["rate"] = round(rate, 4)
+    last_success = _num(fx.get("lastSuccessAt"))
+    if last_success is None or now - last_success >= FX_STAMP_REFRESH_S:
+        fx["lastSuccessAt"] = now
+    if ref_bank and mult:
+        old_bank, old_mult = _num(fx.get("bank")), _num(fx.get("multiplier"))
+        if old_bank is None or old_bank <= 0 or abs(ref_bank / old_bank - 1) >= 0.005:
+            fx["bank"] = round(ref_bank, 4)
+        if old_mult is None or old_mult <= 0 or abs(mult / old_mult - 1) >= 0.005:
+            fx["multiplier"] = round(mult, 6)
     return rate, source
 
 # ── Data fetch: Binance ───────────────────────────────────────────
@@ -710,7 +759,12 @@ def ensure_ath_atl(ath_cache, symbol, series):
         fresh = fetch_binance_ath_atl(symbol)
         if fresh:
             ath_cache[symbol] = fresh
-    return ath_cache.get(symbol)
+    entry = ath_cache.get(symbol)
+    fetched_at = _num((entry or {}).get("fetchedAt"))
+    if not fetched_at or time.time() * 1000 - fetched_at > ATH_MAX_STALE_S * 1000:
+        ath_cache.pop(symbol, None)
+        return None
+    return entry
 
 def resolve_ath_atl(entry, cur, rate):
     """ATH/ATL in INR at the current effective rate, widened by the live price (a new extreme is dated today)."""
@@ -872,6 +926,9 @@ def cg_liquidity_of(entry):
     volume vs the coin's own median over the days before them (needs ~4 weeks of history)."""
     if not entry:
         return None
+    cached_at = _num(entry.get("at"))
+    if cached_at is None or cached_at <= 0 or time.time() - cached_at > CG_MAX_STALE_S:
+        return None
     v = entry.get("v") or []
     recent, baseline, mcap = entry.get("vol"), None, entry.get("mcap")
     if len(v) >= 14:  # no history yet -> today's figures give turnover only
@@ -880,7 +937,7 @@ def cg_liquidity_of(entry):
         mcap = entry.get("m") or mcap
     if recent is None or recent < 0:
         return None
-    return {"turnover": recent / mcap if (mcap and mcap > 0) else None, "rel": recent / baseline if (baseline and baseline > 0) else None}
+    return {"turnover": recent / mcap if (mcap and mcap > 0) else None, "rel": recent / baseline if (baseline and baseline > 0) else None, "recentUsd": recent}
 
 def liquidity_verdict(volume, ta, cg, rate):
     """One liquidity read. CoinGecko (per coin): turnover = is there a market, rel = is it deteriorating (7d vs the coin's own
@@ -900,11 +957,14 @@ def liquidity_verdict(volume, ta, cg, rate):
     dead_days = sum(1 for v in days if dead_day(v)) if isinstance(days, list) else None
     dead_streak = isinstance(days, list) and len(days) >= VOL_EXIT_DAYS and dead_days == len(days)
     turnover, rel = (cg or {}).get("turnover"), (cg or {}).get("rel")
+    recent_usd = (cg or {}).get("recentUsd")
+    cg_below_ceil = recent_usd is None or recent_usd < CG_FADING_CEIL_USD
+    cg_fading = rel is not None and rel < CG_FADING_RATIO and cg_below_ceil
     have_cg = turnover is not None or rel is not None
-    cg_dead = (turnover is not None and turnover < CG_TURNOVER_DEAD) or (rel is not None and rel < CG_COLLAPSE_RATIO)
+    cg_dead = (turnover is not None and turnover < CG_TURNOVER_DEAD) or (rel is not None and rel < CG_COLLAPSE_RATIO and cg_below_ceil)
     return {"volMedInr": vol_med_inr, "volRel": vol_rel, "negligible": negligible, "deadNow": dead_now, "deadDays": dead_days,
             "deadStreak": dead_streak, "haveCg": have_cg, "turnover": turnover, "rel": rel, "cgDead": cg_dead,
-            "risk": bool((turnover is not None and turnover < CG_TURNOVER_THIN) or (rel is not None and rel < CG_FADING_RATIO)),
+            "risk": bool((turnover is not None and turnover < CG_TURNOVER_THIN) or cg_fading),
             "dead": bool(dead_now and dead_streak and not (have_cg and not cg_dead))}
 
 # ── Signal engine (1:1 with Portfolio_Tracker.html) ───────────────
@@ -1223,7 +1283,8 @@ def classify_holding(coin_id, md, item, ta, macro_ta, dca_log, rate, cg=None):
         rsi_closed_ob = closed_rsi is not None and closed_rsi >= ob
         ema_stretched = ema_stretch_pct is not None and ema_stretch_pct >= SWING_TRIM_EMA_STRETCH_PCT
         surge_stretched = surge_30d_pct is not None and surge_30d_pct >= SWING_TRIM_SURGE_30D_PCT
-        parabolic = ema_stretched or surge_stretched
+        above_ema_floor = ema_stretch_pct is None or ema_stretch_pct >= 0
+        parabolic = above_ema_floor and (ema_stretched or surge_stretched)
         if near_high and rsi_live_ob and rsi_closed_ob and parabolic:
             signal, strength = "SWING TRIM", max(strength, 65)
             bits = " & ".join(b for b in (f"+{ema_stretch_pct:.2f}% above EMA-200" if ema_stretched else None, f"+{surge_30d_pct:.2f}% in 30d" if surge_stretched else None) if b)
@@ -1232,7 +1293,10 @@ def classify_holding(coin_id, md, item, ta, macro_ta, dca_log, rate, cg=None):
         elif near_high and rsi_live_ob and not rsi_closed_ob:
             reason = f"{below_high_pct:.2f}% below its {swing_window}d high and live RSI {live_rsi:.2f} is overbought (≥{ob:.2f}), but the last daily close (RSI {f2(closed_rsi)}) hasn't confirmed it yet — waiting for a daily close."
         elif near_high and rsi_live_ob and rsi_closed_ob and not parabolic:
-            reason = f"{below_high_pct:.2f}% below its {swing_window}d high with extreme RSI ({live_rsi:.2f}), but not parabolic enough yet (needs ≥+{SWING_TRIM_EMA_STRETCH_PCT:.2f}% above EMA-200 or ≥+{SWING_TRIM_SURGE_30D_PCT:.2f}% in 30d) — holding to avoid trimming early."
+            if not above_ema_floor and surge_stretched:
+                reason = f"{below_high_pct:.2f}% below its {swing_window}d high with extreme RSI ({live_rsi:.2f}) and +{surge_30d_pct:.2f}% in 30d, but still {abs(ema_stretch_pct):.2f}% below EMA-200 — holding to avoid trimming a downtrend bounce."
+            else:
+                reason = f"{below_high_pct:.2f}% below its {swing_window}d high with extreme RSI ({live_rsi:.2f}), but not parabolic enough yet (needs above EMA-200 and ≥+{SWING_TRIM_EMA_STRETCH_PCT:.2f}% EMA or ≥+{SWING_TRIM_SURGE_30D_PCT:.2f}% 30d) — holding to avoid trimming early."
         elif lean == "swing" and ((add_reason_shown and signal == "WAIT") or (ath_pct is not None and ath_pct > ath_tiers["watch"])):
             lead = f"{below_high_pct:.1f}% below its {swing_window}d high"
             reason = (f"{lead} (within this coin's own ≤{near_high_pct:.2f}% band), but RSI ({f2(live_rsi)}) hasn't reached this coin's own overbought zone (≥{ob:.2f}) yet."
@@ -1299,7 +1363,8 @@ def refresh_ta(state, symbols, rate):
         end = series["closesEndTs"]
         if end is None or now_ms - end > TA_MAX_DATA_AGE_MS:
             stale_feeds += 1
-            print(f"Daily history for {s} ends {datetime.fromtimestamp(end / 1000, tz=timezone.utc):%Y-%m-%d} — too old, discarded.")
+            end_label = datetime.fromtimestamp(end / 1000, tz=timezone.utc).strftime("%Y-%m-%d") if end else "unknown"
+            print(f"Daily history for {s} ends {end_label} — too old or invalid, discarded.")
             continue
         if build_ta(series, rate) is None:
             audit_failures += 1
@@ -1364,7 +1429,7 @@ def fetch_mcap_ranks():
         if not base or not rank or rank <= 0 or rank > MCAP_FETCH_N or base in ranks or base in STABLECOIN_BASES or base == "USDT":
             continue  # sorted by mcap, so the first entry per symbol is the largest
         ranks[base] = int(rank)
-        markets[base] = {"vol": _num(r.get("total_volume")), "mcap": _num(r.get("market_cap"))}
+        markets[base] = {"vol": _num(r.get("total_volume")), "mcap": _num(r.get("market_cap")), "at": time.time()}
     return (ranks or None), markets
 
 def run_candidate_discovery(state, macro_ta, rate, info):
@@ -1420,17 +1485,21 @@ def run_candidate_discovery(state, macro_ta, rate, info):
     queue.sort(key=lambda row: (row[0], row[1]))
     queue = [row[2] for row in queue[:DISCOVER_MAX_TA_FETCHES]]
     seen = state.setdefault("discovery_candidates", {})
+    seen_before = json.loads(json.dumps(seen))
     newly_qualified = []
 
     # Stage 2: daily history per shortlisted coin; ATH only for coins whose last closed RSI is already oversold
     ath_scratch = {}  # throwaway: non-held coins aren't persisted in state.json
     now_ms = time.time() * 1000
+    failed_candidates = []
     for c in queue:
         series = fetch_series_with_retry(c["id"])
-        if not series or series["closesEndTs"] is None or now_ms - series["closesEndTs"] > TA_MAX_DATA_AGE_MS:
+        if not series or series.get("closesEndTs") is None or now_ms - series["closesEndTs"] > TA_MAX_DATA_AGE_MS:
+            failed_candidates.append(c["id"])
             continue
         ta = build_ta(series, rate)
         if not ta or ta.get("rollingLow") is None:
+            failed_candidates.append(c["id"])
             continue
         md, item = c["md"], {"symbol": c["symbol"], "target": None}
         if ta["rsi"] is not None and ta["rsi"] <= ta.get("rsiOversoldThreshold", RSI_OVERSOLD):
@@ -1441,6 +1510,11 @@ def run_candidate_discovery(state, macro_ta, rate, info):
                 newly_qualified.append({"id": c["id"], "symbol": c["symbol"], "rank": c["rank"], "mcap_rank": c.get("mcap_rank"), "result": sig})
             seen[c["id"]] = {"signal": sig["signal"], "lastSeen": today}
 
+    # A partial scan must not clear previously seen candidates or mark discovery complete.
+    if failed_candidates:
+        state["discovery_candidates"] = seen_before
+        print(f"Candidate discovery incomplete: {len(failed_candidates)} candidate history fetch/validation failure(s); will retry next run.")
+        return False
     # Coins that left ACCUMULATE are cleared so they alert fresh if they qualify again later
     for k in [k for k, v in seen.items() if (v or {}).get("lastSeen") != today]:
         del seen[k]
@@ -1461,6 +1535,8 @@ def run_candidate_discovery(state, macro_ta, rate, info):
 
 # ── Main ──────────────────────────────────────────────────────────
 def main():
+    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+        raise SystemExit("Telegram credentials are required; refusing to update signal state without alert delivery.")
     try:
         state = load_state()
     except StateCorrupt as e:
@@ -1468,6 +1544,8 @@ def main():
                       "the bot has NOT overwritten it.")
         raise SystemExit(f"state.json unreadable: {e}")
     migrated = migrate_state(state)
+    if migrated:
+        state["migration_digest_pending"] = True
     ids = list(PORTFOLIO)
     all_ids = list(dict.fromkeys(ids + [MACRO_ID]))
     for cache in ("ta_cache", "ath_cache"):  # prune coins no longer tracked
@@ -1511,10 +1589,11 @@ def main():
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     prev_signals = state.get("signals", {})
     undelivered = set()  # coins whose change alert failed to send: their old stored signal is kept so it re-sends next run
-    if migrated:
-        # first run on Binance data: signals were just rebuilt from scratch, so report them once instead of as 13 changes
+    if state.get("migration_digest_pending"):
+        # Retry the one-time migration digest until Telegram confirms delivery; never lose it on a failed send.
         if send_telegram(digest_message(results, "Tracker bot now runs on Binance data — current signals", state["cg_liq"], rate)):
             state["last_daily"] = today
+            state.pop("migration_digest_pending", None)
     else:
         for cid, r in results.items():
             if prev_signals.get(cid) != r["signal"]:
