@@ -14592,9 +14592,9 @@
   },
   "dataSource": "binance",
   "fx": {
-    "rate": 100.24,
+    "rate": 100.76,
     "bank": 92.03,
-    "multiplier": 1.0892,
+    "multiplier": 1.095694,
     "lastSuccessAt": 1797432628.7815027
   },
   "last_discovery": "2026-12-16",
