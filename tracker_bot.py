@@ -77,6 +77,7 @@ RSI_OVERSOLD   = 30  # fallback only
 RSI_OVERBOUGHT = 85  # fallback only
 TARGET_PROXIMITY_PCT = 3
 EXECUTION_FILL_INR = 1000.0
+INR_GUARD_PCT = 5
 BINANCE_DEPTH_LIMIT = 100
 
 # Liquidity risk has one source per question and no fallback rule. Market (CoinGecko, any venue, per coin): turnover and the last 7 days
@@ -94,7 +95,7 @@ CG_TURNOVER_THIN, CG_TURNOVER_DEAD = 0.002, 0.0005  # global volume / market cap
 CG_FADING_RATIO, CG_COLLAPSE_RATIO = 0.35, 0.10     # last-7-day median volume vs the coin's own prior median
 CG_FADING_CEIL_USD = 5_000_000
 CG_HIST_TTL_S = 24 * 3600
-CG_LIQ_SCHEMA = 2              # 2: entries also hold supply, FDV and ATH (older entries are refreshed once)
+CG_LIQ_SCHEMA = 3              # 3: entries also hold atl & atl_date (older entries are refreshed once)
 CG_HIST_GAP_S = 2.2 if COINGECKO_API_KEY else 4  # pause between CoinGecko history calls: a Demo key allows 30/min, keyless ~15
 
 TA_HISTORY_DAYS = 365
@@ -115,7 +116,7 @@ SWING_TRIM_SURGE_30D_PCT = 50
 
 VOL_SCALE_REF_PCT = 3
 VOL_SCALE_MIN = 0.6
-VOL_SCALE_MAX = 1.8
+VOL_SCALE_MAX = 1.4
 ATH_TIER_ABS_FLOOR_PCT = -95
 ATH_TIER_ABS_CEIL_PCT = -12
 REF_LOW_RSI_MARGIN = 0
@@ -131,12 +132,9 @@ DCA_YEAR_MODERATE_PCT = -30
 YEAR_TIER_ABS_FLOOR_PCT = -80
 YEAR_TIER_ABS_CEIL_PCT  = -10
 
-ATH_TTL_S = 7 * 24 * 3600   # Binance weekly-history ATH/ATL is re-read at most weekly...
-ATH_MAX_STALE_S = 30 * 24 * 3600  # Older fallback extremes are not used for signals after repeated refresh failures.
 FX_MAX_STALE_S = 24 * 3600
 FX_STAMP_REFRESH_S = 6 * 3600
 CG_MAX_STALE_S = 72 * 3600
-ATH_REFRESH_TOL = 5e-4      # ...or sooner if a fresh 365-day daily extreme beats the stored one
 
 DISCOVER_TOP_N = 100            # top N coins by CoinGecko market cap (stablecoins out) that have a Binance USDT pair
 MCAP_FETCH_N = 250              # one CoinGecko call returns up to 250 ranks (same as Portfolio_Tracker.html)
@@ -204,7 +202,7 @@ def load_state():
         with open(STATE_FILE) as f:
             state = json.load(f)
     except FileNotFoundError:
-        return {"signals": {}, "ta_cache": {}, "ath_cache": {}, "last_daily": "", "dca_log": {}}
+        return {"signals": {}, "ta_cache": {}, "last_daily": "", "dca_log": {}}
     except Exception as e:
         raise StateCorrupt(f"{type(e).__name__}: {e}")
     if not isinstance(state, dict):
@@ -703,39 +701,42 @@ def fetch_tickers(symbols=None):
         out.extend(data)
     return None if (failed and not out) else out
 
-def fetch_binance_ask_fill_inr(symbol, rate, budget_inr=EXECUTION_FILL_INR):
-    """Return the VWAP needed to buy exactly budget_inr using Binance spot asks, converted to INR.
-
-    None means the book was unavailable, malformed, or did not contain enough ask liquidity to fill
-    the full INR budget. A best-ask quote is never substituted for a depth-based fill.
-    """
-    if not symbol or not rate or rate <= 0 or not budget_inr or budget_inr <= 0:
+def _walk_book_vwap(levels, budget_usdt):
+    """Return VWAP in USDT for exactly budget_usdt across order-book levels, or None if depth is insufficient."""
+    if not isinstance(levels, list) or not levels or budget_usdt <= 0:
         return None
-    book = binance_get("/api/v3/depth", {"symbol": symbol, "limit": BINANCE_DEPTH_LIMIT})
-    asks = book.get("asks") if isinstance(book, dict) else None
-    if not isinstance(asks, list) or not asks:
-        return None
-    remaining_usdt = budget_inr / rate
+    remaining = budget_usdt
     total_qty = 0.0
     total_quote = 0.0
-    for level in asks:
+    for level in levels:
         if not isinstance(level, (list, tuple)) or len(level) < 2:
             return None
         price, quantity = _num(level[0]), _num(level[1])
         if price is None or quantity is None or price <= 0 or quantity <= 0:
             return None
-        available_quote = price * quantity
-        take_quote = min(remaining_usdt, available_quote)
-        take_qty = take_quote / price
-        total_qty += take_qty
+        take_quote = min(remaining, price * quantity)
+        total_qty += take_quote / price
         total_quote += take_quote
-        remaining_usdt -= take_quote
-        if remaining_usdt <= max(1e-12, budget_inr / rate * 1e-10):
-            if total_qty <= 0:
-                return None
-            return (total_quote / total_qty) * rate
+        remaining -= take_quote
+        if remaining <= max(1e-12, budget_usdt * 1e-10):
+            return (total_quote / total_qty) if total_qty > 0 else None
     return None
 
+def fetch_binance_fills_inr(symbol, rate, budget_inr=EXECUTION_FILL_INR):
+    """Return complete ₹1,000 buy (askFillInr) and sell (bidFillInr) VWAPs from one Binance spot depth call."""
+    empty = {"askFillInr": None, "bidFillInr": None}
+    if not symbol or not rate or rate <= 0 or not budget_inr or budget_inr <= 0:
+        return empty
+    book = binance_get("/api/v3/depth", {"symbol": symbol, "limit": BINANCE_DEPTH_LIMIT})
+    if not isinstance(book, dict):
+        return empty
+    budget_usdt = budget_inr / rate
+    ask_vwap = _walk_book_vwap(book.get("asks"), budget_usdt)
+    bid_vwap = _walk_book_vwap(book.get("bids"), budget_usdt)
+    return {
+        "askFillInr": ask_vwap * rate if ask_vwap is not None else None,
+        "bidFillInr": bid_vwap * rate if bid_vwap is not None else None,
+    }
 
 def normalize_ticker(t, rate, tick_size=None):
     """One normaliser for portfolio coins AND Discover candidates (as in the HTML tool). INR = USDT x rate."""
@@ -746,6 +747,7 @@ def normalize_ticker(t, rate, tick_size=None):
         "symbol": t.get("symbol"),
         "current_price": inr("lastPrice"), "low_24h": inr("lowPrice"), "high_24h": inr("highPrice"),
         "total_volume": inr("quoteVolume"), "change_24h": _num(t.get("priceChangePercent")),
+        "bestBid": None, "askFillInr": None, "bidFillInr": None,
         "spreadPct": None, "spreadTicks": None, "deadBook": False,
         "ath": None, "ath_change_percentage": None, "ath_date": None, "atl": None, "atl_date": None,
         "notFound": False,
@@ -755,72 +757,44 @@ def normalize_ticker(t, rate, tick_size=None):
         if not (bid > 0) or not (ask > 0) or ask < bid:
             md["deadBook"] = True
         else:
+            md["bestBid"] = bid * rate
             mid = (bid + ask) / 2
             md["spreadPct"] = (ask - bid) / mid * 100 if mid > 0 else None
             md["spreadTicks"] = math.floor((ask - bid) / tick_size + 0.5) if tick_size else None
     return md
 
-def fetch_binance_ath_atl(symbol):
-    """All-time high/low in USDT from Binance's weekly history, refined to the exact day (same as the HTML tool)."""
-    wk = binance_get("/api/v3/klines", {"symbol": symbol, "interval": "1w", "limit": 1000})
-    if not isinstance(wk, list) or not wk:
-        return None
-    max_k = min_k = wk[0]
-    for k in wk:
-        if float(k[2]) > float(max_k[2]):
-            max_k = k
-        if float(k[3]) < float(min_k[3]):
-            min_k = k
-    exact_high, exact_low = max_k, min_k
-    d_high = binance_get("/api/v3/klines", {"symbol": symbol, "interval": "1d", "startTime": max_k[0], "endTime": max_k[6], "limit": 10})
-    d_low = binance_get("/api/v3/klines", {"symbol": symbol, "interval": "1d", "startTime": min_k[0], "endTime": min_k[6], "limit": 10})
-    for k in d_high if isinstance(d_high, list) else []:
-        if float(k[2]) >= float(exact_high[2]):
-            exact_high = k
-    for k in d_low if isinstance(d_low, list) else []:
-        if float(k[3]) <= float(exact_low[3]):
-            exact_low = k
-    day = lambda ms: datetime.fromtimestamp(ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
-    return {
-        "binAthUsd": float(exact_high[2]), "binAthDate": day(exact_high[0]),
-        "binAtlUsd": float(exact_low[3]), "binAtlDate": day(exact_low[0]),
-        "binListDate": day(wk[0][0]), "fetchedAt": time.time() * 1000,
-    }
-
-def ensure_ath_atl(ath_cache, symbol, series):
-    """Fetch/refresh one coin's ATH/ATL entry in `ath_cache` when missing, older than a week, or beaten by a fresh
-    365-day daily extreme in `series`. Used for the portfolio (persisted cache) and Discover (throwaway dict)."""
-    e = ath_cache.get(symbol)
-    stale = (not e or not e.get("fetchedAt") or time.time() * 1000 - e["fetchedAt"] > ATH_TTL_S * 1000)
-    if not stale and series:
-        y_hi, y_lo = max(series["highsUsd"][-YEAR_HIGH_DAYS:]), min(series["lowsUsd"][-YEAR_HIGH_DAYS:])
-        stale = (y_lo < e["binAtlUsd"] * (1 - ATH_REFRESH_TOL)) or (y_hi > e["binAthUsd"] * (1 + ATH_REFRESH_TOL))
-    if stale:
-        fresh = fetch_binance_ath_atl(symbol)
-        if fresh:
-            ath_cache[symbol] = fresh
-    entry = ath_cache.get(symbol)
-    fetched_at = _num((entry or {}).get("fetchedAt"))
-    if not fetched_at or time.time() * 1000 - fetched_at > ATH_MAX_STALE_S * 1000:
-        ath_cache.pop(symbol, None)
-        return None
-    return entry
-
-def resolve_ath_atl(entry, cur, rate):
-    """ATH/ATL in INR at the current effective rate, widened by the live price (a new extreme is dated today)."""
+def resolve_ath_atl(cg_entry, ta, cur, rate):
+    """ATH/ATL in INR matching Portfolio_Tracker.html's resolveAthAtlForId(): CoinGecko global ATH/ATL,
+    folded with the trailing 365-day Binance highs/lows and current live price."""
+    e = cg_entry or {}
+    yr = (ta or {}).get("year") or {}
     now_iso = datetime.now(timezone.utc).isoformat()
-    ath = ath_date = atl = atl_date = None
-    if entry and (entry.get("binAthUsd") or 0) > 0:
-        ath, ath_date = entry["binAthUsd"] * rate, entry["binAthDate"]
-    if ath is not None and cur is not None and cur > ath:
-        ath, ath_date = cur, now_iso
-    if entry and (entry.get("binAtlUsd") or 0) > 0:
-        atl, atl_date = entry["binAtlUsd"] * rate, entry["binAtlDate"]
-    if atl is not None and cur is not None and cur > 0 and cur < atl:
-        atl, atl_date = cur, now_iso
+    day_from_ago = lambda d: (datetime.now(timezone.utc) - timedelta(days=int(d))).strftime("%Y-%m-%d")
+
+    best_ath = e["ath"] * rate if ((e.get("ath") or 0) > 0 and rate and rate > 0) else None
+    best_ath_date = e.get("ath_date") if best_ath is not None else None
+    yr_hi = _num(yr.get("high"))
+    if yr_hi is not None and yr_hi > 0 and (best_ath is None or yr_hi > best_ath):
+        best_ath = yr_hi
+        if yr.get("highDaysAgo") is not None:
+            best_ath_date = day_from_ago(yr["highDaysAgo"])
+    if cur is not None and cur > 0 and (best_ath is None or cur > best_ath):
+        best_ath, best_ath_date = cur, now_iso
+
+    best_atl = e["atl"] * rate if ((e.get("atl") or 0) > 0 and rate and rate > 0) else None
+    best_atl_date = e.get("atl_date") if best_atl is not None else None
+    yr_lo = _num(yr.get("low"))
+    if yr_lo is not None and yr_lo > 0 and (best_atl is None or yr_lo < best_atl):
+        best_atl = yr_lo
+        if yr.get("lowDaysAgo") is not None:
+            best_atl_date = day_from_ago(yr["lowDaysAgo"])
+    if cur is not None and cur > 0 and (best_atl is None or cur < best_atl):
+        best_atl, best_atl_date = cur, now_iso
+
     return {
-        "ath": ath, "ath_date": ath_date, "atl": atl, "atl_date": atl_date,
-        "ath_change_percentage": (cur - ath) / ath * 100 if (ath and ath > 0 and cur is not None) else None,
+        "ath": best_ath, "ath_date": best_ath_date,
+        "atl": best_atl, "atl_date": best_atl_date,
+        "ath_change_percentage": (cur - best_ath) / best_ath * 100 if (best_ath and best_ath > 0 and cur is not None) else None,
     }
 
 def fetch_ta_history(symbol):
@@ -881,8 +855,8 @@ def _cg_headers():
     return {"x-cg-demo-api-key": COINGECKO_API_KEY} if COINGECKO_API_KEY else None
 
 def resolve_cg_ids(bases):
-    """{BASE: {"id", "vol", "mcap"}} from CoinGecko's markets endpoint: the top-250 call first, then `symbols` calls for the rest.
-    A symbol can belong to several coins; the best (lowest) market-cap rank wins. None if the first call failed (retry next run)."""
+    """{BASE: {"id", "vol", "mcap", ...}} from CoinGecko's markets endpoint: top-250 call first, then `symbols` calls.
+    A symbol can belong to several coins; the best (lowest) market-cap rank wins. None if the first call failed."""
     found, rank_of, wanted = {}, {}, set(bases)
     def take(rows, names):
         for r in rows:
@@ -890,9 +864,13 @@ def resolve_cg_ids(bases):
             b, rk = str(r.get("symbol") or "").upper(), _num(r.get("market_cap_rank"))
             if b in names and rk and rk > 0 and rk < rank_of.get(b, float("inf")):
                 rank_of[b] = rk
-                found[b] = {"id": r.get("id"), "vol": _num(r.get("total_volume")), "mcap": _num(r.get("market_cap")),
-                            "circ": _num(r.get("circulating_supply")), "total": _num(r.get("total_supply")), "max": _num(r.get("max_supply")),
-                            "fdv": _num(r.get("fully_diluted_valuation")), "ath": _num(r.get("ath")), "ath_date": r.get("ath_date")}
+                found[b] = {
+                    "id": r.get("id"), "vol": _num(r.get("total_volume")), "mcap": _num(r.get("market_cap")),
+                    "circ": _num(r.get("circulating_supply")), "total": _num(r.get("total_supply")), "max": _num(r.get("max_supply")),
+                    "fdv": _num(r.get("fully_diluted_valuation")),
+                    "ath": _num(r.get("ath")), "ath_date": r.get("ath_date"),
+                    "atl": _num(r.get("atl")), "atl_date": r.get("atl_date"),
+                }
     rows = _fetch_json(f"https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&order=market_cap_desc&per_page={MCAP_FETCH_N}&page=1&sparkline=false", 10, _cg_headers())
     if not isinstance(rows, list):
         return None
@@ -909,19 +887,39 @@ def resolve_cg_ids(bases):
     return found
 
 def fetch_cg_history(cg_id):
-    """91 daily points of global volume and market cap; today's partial day dropped. None on any failure."""
+    """91 daily points of global volume and market cap; today's partial UTC day dropped if present.
+    Returns None on invalid, incomplete (< 14 valid positive days), or failed responses."""
     j = _fetch_json(f"https://api.coingecko.com/api/v3/coins/{quote(str(cg_id))}/market_chart?vs_currency=usd&days=91&interval=daily", 15, _cg_headers())
-    if not isinstance(j, dict):
+    if not isinstance(j, dict) or not isinstance(j.get("total_volumes"), list):
         return None
+    today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
     def col(k):
-        pts = [_num(p[1]) for p in (j.get(k) or []) if isinstance(p, (list, tuple)) and len(p) > 1]
-        return [v for v in pts if v is not None][:-1]
+        arr = j.get(k)
+        if not isinstance(arr, list):
+            return []
+        pts = [(p[0], _num(p[1])) for p in arr if isinstance(p, (list, tuple)) and len(p) > 1]
+        pts = [(ts, val) for ts, val in pts if val is not None and val >= 0]
+        if not pts:
+            return []
+        last_ts = _num(pts[-1][0])
+        if last_ts is not None:
+            try:
+                drop_last = datetime.fromtimestamp(last_ts / 1000, tz=timezone.utc).strftime("%Y-%m-%d") == today_utc
+            except (OverflowError, OSError, ValueError):
+                drop_last = len(pts) > 90
+        else:
+            drop_last = len(pts) > 90
+        return [val for _, val in (pts[:-1] if drop_last else pts)]
+
     v, m = col("total_volumes"), col("market_caps")
-    return {"v": [round(x) for x in v[-90:]] if len(v) >= 14 else [], "m": round(m[-1]) if m else 0}
+    if len(v) < 14 or not any(x > 0 for x in v):
+        return None
+    return {"v": [round(x) for x in v[-90:]], "m": round(m[-1]) if m else 0}
 
 def refresh_cg_liq(state, bases):
     """Per-coin CoinGecko liquidity cached in state.json for CG_HIST_TTL_S: one history call per coin per day, spaced out.
-    A failure (rate limit, offline) stops the batch and keeps the old entries until the next run."""
+    A failure (rate limit, offline, incomplete payload) stops/skips without overwriting prior valid history."""
     cache = state.setdefault("cg_liq", {})
     for k in [k for k in cache if k not in bases]:
         del cache[k]
@@ -954,7 +952,7 @@ def refresh_cg_liq(state, bases):
         first = False
         h = fetch_cg_history(entry["id"])
         if h is None:
-            print(f"CoinGecko history unavailable for {b} — keeping previous values, retrying next run.")
+            print(f"CoinGecko history unavailable/incomplete for {b} — keeping previous values, retrying next run.")
             break
         entry.update(h)
         entry["at"] = now
@@ -1264,13 +1262,13 @@ def classify_holding(coin_id, md, item, ta, macro_ta, dca_log, rate, cg=None):
     # ── Add pipeline (only for coins at WAIT) ──
     add_reason_shown = False
     dca_gap_pct = dca_required_gap_pct = next_dca_price = None
+    ask_fill_inr = md.get("askFillInr")
     if signal == "WAIT":
         rel_bonus, rel_note = 0, ""
         if rel_strength is not None:
             rel_bonus = max(REL_STRENGTH_MIN_BONUS, min(REL_STRENGTH_MAX_BONUS, rel_strength / REL_STRENGTH_SCALE))
             rel_note = f" {'Outperforming' if rel_strength > 0 else 'Underperforming'} BTC ({rel_strength:+.2f}pp over {REL_STRENGTH_WINDOW_DAYS}d) — {'capital may already be rotating in.' if rel_strength > 0 else 'weight this accordingly.'}"
 
-        ask_fill_inr = md.get("askFillInr")
         if ta and ta.get("rollingLow") is not None and gate_low and gate_low > 0 and cur is not None and ask_fill_inr is not None:
             add_reason_shown = True
             above_low = (ask_fill_inr - gate_low) / gate_low * 100
@@ -1283,11 +1281,11 @@ def classify_holding(coin_id, md, item, ta, macro_ta, dca_log, rate, cg=None):
             rsi_oversold = rsi_live_oversold and rsi_closed_oversold
             if near_low and rsi_oversold:
                 last_log = (dca_log or {}).get(coin_id)
-                gap = get_dca_gap_status(cur, last_log, ta.get("avgDailyMove"), dca_history_of(dca_log, coin_id))
+                gap = get_dca_gap_status(ask_fill_inr, last_log, ta.get("avgDailyMove"), dca_history_of(dca_log, coin_id))
                 dca_gap_pct, dca_required_gap_pct, next_dca_price = gap["gapPct"], gap["requiredGapPct"], gap["nextDcaPrice"]
                 if gap["cleared"]:
                     signal, strength = "ACCUMULATE", math.floor(strength + 30 + rel_bonus + 0.5)
-                    gap_note = "" if (last_log is None or gap["gapPct"] is None) else f" Also {gap['gapPct']:.2f}% below last DCA ({fmt_inr(gap['lastDcaPrice'])}) — a real step down."
+                    gap_note = "" if (last_log is None or gap["gapPct"] is None) else f" Also {gap['gapPct']:.2f}% below last DCA ({fmt_inr(gap['lastDcaPrice'])}) at the current ₹1,000 buy fill — a real step down."
                     reason = f"{depth:.2f}% below ATH{yr_note}, {above_low:.2f}% above its {gate_window}d low (within this coin's own ≤{near_low_pct:.2f}% band), RSI {live_rsi:.2f} (oversold vs this coin's own ≤{rsi_threshold:.2f} bottom zone) — conditions met.{gap_note}{rel_note}"
                 else:
                     g = gap["gapPct"]
@@ -1295,7 +1293,7 @@ def classify_holding(coin_id, md, item, ta, macro_ta, dca_log, rate, cg=None):
                     if g is None:
                         pos = "its previous DCA price is invalid"
                     else:
-                        pos = f"only {g:.2f}% below last DCA ({last_txt})" if g >= 0 else f"{abs(g):.2f}% above last DCA ({last_txt}), not below it"
+                        pos = f"only {g:.2f}% below last DCA ({last_txt}) at the current ₹1,000 buy fill" if g >= 0 else f"{abs(g):.2f}% above last DCA ({last_txt}) at the current ₹1,000 buy fill, not below it"
                     step = f" (DCA #{gap['stepCount'] + 1})" if gap["stepCount"] > 1 else ""
                     reason = f"Still meets add conditions, but {pos}. Needs ≥{gap['requiredGapPct']:.2f}% below that{step} — next DCA near {fmt_inr(gap['nextDcaPrice'])}. Held at WAIT.{rel_note}"
             elif near_low and rsi_live_oversold and not rsi_closed_oversold:
@@ -1304,19 +1302,19 @@ def classify_holding(coin_id, md, item, ta, macro_ta, dca_log, rate, cg=None):
                 reason = f"{depth:.2f}% below ATH{yr_note}, near its {gate_window}d low, but RSI ({f2(live_rsi)}) hasn't reached this coin's own oversold zone (≤{rsi_threshold:.2f}) yet."
             else:
                 reason = f"{depth:.2f}% below ATH{yr_note}, but {abs(above_low):.2f}% {'above' if above_low >= 0 else 'below'} its {gate_window}d low — outside this coin's own ≤{near_low_pct:.2f}% near-low band."
-        elif ta and ta.get("rollingLow") is not None and gate_low and gate_low > 0 and cur is not None and md.get("askFillInr") is None:
-            reason = "The Binance ask-side order book could not establish a complete ₹1,000 buy fill, so 90-day-low proximity is unverified."
+        elif ta and ta.get("rollingLow") is not None and gate_low and gate_low > 0 and cur is not None and ask_fill_inr is None:
+            reason = f"Cannot verify proximity to its {gate_window}d low: a complete ₹{int(EXECUTION_FILL_INR)} ask-side fill is unavailable from Binance."
         else:
             reason = "Not enough price history loaded yet to judge proximity to its recent-range low."
 
-    # ── Swing trim: which question applies (add or trim) is decided first from the plain 90d range ──
-    ask_fill_for_range = md.get("askFillInr")
-    d_to_low = (ask_fill_for_range - effective_low) / ask_fill_for_range if (effective_low is not None and ask_fill_for_range and ask_fill_for_range > 0) else None
-    d_to_high = (effective_high - cur) / cur if (effective_high is not None and cur) else None
+    # ── Swing trim: which question applies (add or trim) is decided first from the plain 90d range (fair price) ──
+    d_to_low = (cur - effective_low) / cur if (effective_low is not None and cur is not None and cur > 0) else None
+    d_to_high = (effective_high - cur) / cur if (effective_high is not None and cur is not None and cur > 0) else None
     lean = "swing" if (d_to_low is not None and d_to_high is not None and d_to_high < d_to_low) else "add"
     swing_high, swing_window = (gate_high if gate_high is not None else effective_high), gate_high_window
     ema_stretch_pct = (cur - live_ema_long) / live_ema_long * 100 if (live_ema_long is not None and live_ema_long > 0 and cur is not None) else None
     surge_30d_pct = calc_return_pct(live_closes, 30)
+    pre_swing = (signal, strength, reason)
     if swing_high is not None and cur is not None and signal not in ("EXIT", "ACCUMULATE", "TRIM"):
         below_high_pct = (swing_high - cur) / swing_high * 100
         near_high_pct = (ta or {}).get("nearLowThresholdPct", DCA_DIP_NEAR_PCT)
@@ -1349,14 +1347,30 @@ def classify_holding(coin_id, md, item, ta, macro_ta, dca_log, rate, cg=None):
         elif near_high:
             reason = f"{reason} Also {below_high_pct:.2f}% below its {swing_window}d high, but RSI ({f2(live_rsi)}) hasn't reached this coin's own overbought zone (≥{ob:.2f}) yet."
 
-    if target and cur is not None and cur >= target * (1 - TARGET_PROXIMITY_PCT / 100) and signal != "EXIT":
+    bid_fill_inr = md.get("bidFillInr")
+    if signal == "SWING TRIM":
+        if bid_fill_inr is None:
+            signal, strength, reason = pre_swing
+            reason = f"{reason} (Swing trim held back: Binance bid depth < ₹{int(EXECUTION_FILL_INR)} — ₹{int(EXECUTION_FILL_INR)} sell fill unverified.)"
+        elif cur and cur > 0:
+            under = (1 - bid_fill_inr / cur) * 100
+            if under > INR_GUARD_PCT:
+                signal, strength, reason = pre_swing
+                reason = f"{reason} (Swing trim held back: Binance ₹{int(EXECUTION_FILL_INR)} sell fill is {fmt_inr(bid_fill_inr)}, {under:.1f}% below fair value ({fmt_inr(cur)}) — selling here now would be into a weak book.)"
+
+    near_target = bool(target and bid_fill_inr is not None and bid_fill_inr >= target * (1 - TARGET_PROXIMITY_PCT / 100))
+    top_bid = md.get("bestBid")
+    top_near_target = bool(not near_target and target and top_bid is not None and top_bid >= target * (1 - TARGET_PROXIMITY_PCT / 100))
+    if near_target and signal != "EXIT":
         signal = "TRIM"
-        strength = 80 if cur >= target else 70
-        reason = f"Price is at or within {TARGET_PROXIMITY_PCT:.2f}% of your target ({fmt_inr(target)}) — worth considering a trim regardless of what the underlying discount signal says."
+        strength = 80 if bid_fill_inr >= target else 70
+        reason = f"₹{int(EXECUTION_FILL_INR)} sell fill is at or within {TARGET_PROXIMITY_PCT:.2f}% of your target ({fmt_inr(target)}) — worth considering a trim regardless of what the underlying discount signal says. (Using Binance ₹{int(EXECUTION_FILL_INR)} sell fill.)"
+    elif top_near_target and signal != "EXIT":
+        reason = f"{reason} (Binance top bid reached target zone, but bid depth is < ₹{int(EXECUTION_FILL_INR)} — TRIM held.)"
 
     return {
         "signal": signal, "strength": strength, "reason": reason, "cmp": cur,
-        "askFillInr": md.get("askFillInr"), "askFillBudgetInr": EXECUTION_FILL_INR,
+        "askFillInr": ask_fill_inr, "bidFillInr": bid_fill_inr, "fillBudgetInr": EXECUTION_FILL_INR,
         "athPct": ath_pct, "rsi": live_rsi, "sentiment": sentiment, "relStrengthVsBtc": rel_strength,
         "dcaGapPct": dca_gap_pct, "dcaRequiredGapPct": dca_required_gap_pct, "nextDcaPrice": next_dca_price,
         "rsiOversoldThreshold": os_thr, "rsiOverboughtThreshold": ob_thr,
@@ -1461,9 +1475,7 @@ def is_stablecoin_pair(base, t):
     return bool(px and 0.97 <= px <= 1.03 and lo and lo > 0 and hi is not None and hi >= lo and (hi - lo) / px < 0.01)
 
 def fetch_mcap_ranks():
-    """{BASE: CoinGecko market-cap rank} for the top MCAP_FETCH_N coins, stablecoins removed. The rank is CoinGecko's
-    own, so dropping a stablecoin leaves a gap rather than shifting the others. Returns (ranks, markets): ranks is None if
-    unreachable -> volume order; markets is {BASE: {"vol", "mcap"}} from the same call, for the candidates' turnover check."""
+    """{BASE: CoinGecko market-cap rank} for the top MCAP_FETCH_N coins, stablecoins removed. Returns (ranks, markets)."""
     rows = _fetch_json(f"https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&order=market_cap_desc&per_page={MCAP_FETCH_N}&page=1&sparkline=false", 10, _cg_headers())
     if not isinstance(rows, list):
         return None, {}
@@ -1474,7 +1486,12 @@ def fetch_mcap_ranks():
         if not base or not rank or rank <= 0 or rank > MCAP_FETCH_N or base in ranks or base in STABLECOIN_BASES or base == "USDT":
             continue  # sorted by mcap, so the first entry per symbol is the largest
         ranks[base] = int(rank)
-        markets[base] = {"vol": _num(r.get("total_volume")), "mcap": _num(r.get("market_cap")), "at": time.time()}
+        markets[base] = {
+            "vol": _num(r.get("total_volume")), "mcap": _num(r.get("market_cap")),
+            "ath": _num(r.get("ath")), "ath_date": r.get("ath_date"),
+            "atl": _num(r.get("atl")), "atl_date": r.get("atl_date"),
+            "at": time.time(),
+        }
     return (ranks or None), markets
 
 def run_candidate_discovery(state, macro_ta, rate, info):
@@ -1501,6 +1518,7 @@ def run_candidate_discovery(state, macro_ta, rate, info):
         if mcap and (mcap_rank is None or mcap_rank > DISCOVER_TOP_N):
             continue  # outside the mcap top N (or a stablecoin)
         md = normalize_ticker(t, rate, info[sym]["tick"])
+        md.update(resolve_ath_atl(markets.get(base.upper()), None, md["current_price"], rate))
         if md["total_volume"] and md["total_volume"] > 0:
             matched.append({"id": sym, "symbol": base, "md": md, "mcap_rank": mcap_rank})
     matched.sort(key=(lambda c: c["mcap_rank"]) if mcap else (lambda c: -c["md"]["total_volume"]))
@@ -1516,15 +1534,13 @@ def run_candidate_discovery(state, macro_ta, rate, info):
         md = c["md"]
         if c["id"] in PORTFOLIO:
             continue
+        if md.get("ath_change_percentage") is not None and md["ath_change_percentage"] > DCA_MODERATE_PCT * VOL_SCALE_MIN:
+            continue
         a = above_24h_low(md)
         if a is not None and a > DCA_NEAR_LOW_CEIL_PCT:
             continue
-        v = md["total_volume"]
-        if v is None or v < ABSOLUTE_DEAD_VOLUME:
-            continue
-        # Thin market = low turnover (CoinGecko volume / market cap from the same call), the same test holdings get
-        turnover = (cg_liquidity_of(markets.get(c["symbol"].upper())) or {}).get("turnover")
-        if turnover is not None and turnover < CG_TURNOVER_THIN:
+        liq = liquidity_verdict(md["total_volume"], None, cg_liquidity_of(markets.get(c["symbol"].upper())), rate)
+        if md["total_volume"] is None or liq["negligible"] or liq["risk"]:
             continue
         queue.append((a if a is not None else float("inf"), md.get("change_24h") or 0, c))
     queue.sort(key=lambda row: (row[0], row[1]))
@@ -1533,8 +1549,7 @@ def run_candidate_discovery(state, macro_ta, rate, info):
     seen_before = json.loads(json.dumps(seen))
     newly_qualified = []
 
-    # Stage 2: daily history per shortlisted coin; ATH only for coins whose last closed RSI is already oversold
-    ath_scratch = {}  # throwaway: non-held coins aren't persisted in state.json
+    # Stage 2: daily history per shortlisted coin; depth check only when closed RSI is already oversold
     now_ms = time.time() * 1000
     failed_candidates = []
     for c in queue:
@@ -1547,10 +1562,11 @@ def run_candidate_discovery(state, macro_ta, rate, info):
             failed_candidates.append(c["id"])
             continue
         md, item = c["md"], {"symbol": c["symbol"], "target": None}
-        md["askFillInr"] = fetch_binance_ask_fill_inr(c["id"], rate)
+        cg_entry = markets.get(c["symbol"].upper())
+        md.update(resolve_ath_atl(cg_entry, ta, md["current_price"], rate))
         if ta["rsi"] is not None and ta["rsi"] <= ta.get("rsiOversoldThreshold", RSI_OVERSOLD):
-            md.update(resolve_ath_atl(ensure_ath_atl(ath_scratch, c["id"], series), md["current_price"], rate))
-        sig = classify_holding(c["id"], md, item, ta, macro_ta, None, rate, cg_liquidity_of(markets.get(c["symbol"].upper())))
+            md.update(fetch_binance_fills_inr(c["id"], rate))
+        sig = classify_holding(c["id"], md, item, ta, macro_ta, None, rate, cg_liquidity_of(cg_entry))
         if sig.get("signal") in DISCOVERY_REPORT_SIGNALS:
             if sig["signal"] != (seen.get(c["id"]) or {}).get("signal"):
                 newly_qualified.append({"id": c["id"], "symbol": c["symbol"], "rank": c["rank"], "mcap_rank": c.get("mcap_rank"), "result": sig})
@@ -1594,10 +1610,10 @@ def main():
         state["migration_digest_pending"] = True
     ids = list(PORTFOLIO)
     all_ids = list(dict.fromkeys(ids + [MACRO_ID]))
-    for cache in ("ta_cache", "ath_cache"):  # prune coins no longer tracked
-        c = state.setdefault(cache, {})
-        for k in [k for k in c if k not in all_ids]:
-            del c[k]
+    ta_cache = state.setdefault("ta_cache", {})
+    for k in [k for k in ta_cache if k not in all_ids]:
+        del ta_cache[k]
+    state.pop("ath_cache", None)  # ATH/ATL now follows CoinGecko + 365d TA (same as HTML)
 
     rate, source = resolve_fx(state)
     if not rate:
@@ -1614,27 +1630,27 @@ def main():
     by_sym = {t["symbol"]: t for t in tickers if t.get("symbol")}
     market = {s: normalize_ticker(by_sym[s], rate, ((info or {}).get(s) or {}).get("tick")) if s in by_sym else {"notFound": True}
               for s in all_ids}
-    print("Fetching Binance ask-side depth for ₹1,000 execution fills...")
+    print("Fetching Binance depth for ₹1,000 buy & sell execution fills...")
     for s in ids:
         if not market[s].get("notFound"):
-            market[s]["askFillInr"] = fetch_binance_ask_fill_inr(s, rate)
+            market[s].update(fetch_binance_fills_inr(s, rate))
 
     print("Refreshing TA (if stale)...")
     refresh_ta(state, all_ids, rate)
-    print("Refreshing CoinGecko liquidity (if stale)...")
+    print("Refreshing CoinGecko liquidity & ATH/ATL (if stale)...")
     refresh_cg_liq(state, [PORTFOLIO[c]["symbol"].upper() for c in ids])
-    ta_cache, ath_cache = state["ta_cache"], state["ath_cache"]
-    for s in all_ids:
-        if not market[s].get("notFound"):
-            ensure_ath_atl(ath_cache, s, ta_cache.get(s))
-            market[s].update(resolve_ath_atl(ath_cache.get(s), market[s]["current_price"], rate))
-    save_state(state)
 
     tas = {s: build_ta(ta_cache.get(s), rate) for s in all_ids}
+    for s in all_ids:
+        if not market[s].get("notFound"):
+            sym_base = PORTFOLIO[s]["symbol"].upper() if s in PORTFOLIO else s.replace("USDT", "")
+            market[s].update(resolve_ath_atl(state["cg_liq"].get(sym_base), tas.get(s), market[s]["current_price"], rate))
+    save_state(state)
+
     macro_ta = tas.get(MACRO_ID)
     dca_log = state.get("dca_log", {})
     results = {cid: classify_holding(cid, market.get(cid), PORTFOLIO[cid], tas.get(cid), macro_ta, dca_log, rate,
-                                 cg_liquidity_of(state["cg_liq"].get(PORTFOLIO[cid]["symbol"].upper()))) for cid in ids}
+                                     cg_liquidity_of(state["cg_liq"].get(PORTFOLIO[cid]["symbol"].upper()))) for cid in ids}
 
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     prev_signals = state.get("signals", {})
