@@ -14583,10 +14583,10 @@
   "discovery_candidates": {},
   "dataSource": "binance",
   "fx": {
-    "rate": 100.81,
+    "rate": 99.99,
     "bank": 92.03,
-    "multiplier": 1.094871,
-    "lastSuccessAt": 1797514807.089587
+    "multiplier": 1.085786,
+    "lastSuccessAt": 1797551244.8322
   },
   "last_discovery": "2026-12-17",
   "cg_liq": {
