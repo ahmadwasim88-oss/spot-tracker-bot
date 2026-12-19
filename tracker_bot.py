@@ -23,7 +23,7 @@ BINANCE_HOSTS = [
 ]
 # INR price = Binance USDT price x effective USDT/INR rate. The rate is the exchange USDT/INR published by the
 # Crypto-tools JSON (what the HTML auto-syncs to); the bank USD/INR rate is only the anchor/fallback.
-USDT_INR_TICKER_URL = "https://usdt-inr-proxy.waseem-ah-zaki.workers.dev/coindcx-ticker"
+USDT_INR_TICKER_URL = "https://usdt-inr-proxy.waseem-ah-zaki.workers.dev/coindcx-ticker?bases=USDT"  # filtered server-side; an older Worker ignores it and returns the full list
 BANK_FX_SOURCES = [
     ("https://api.frankfurter.dev/v2/rate/usd/inr", lambda j: j.get("rate")),
     ("https://open.er-api.com/v6/latest/USD", lambda j: (j.get("rates") or {}).get("INR")),
@@ -77,6 +77,7 @@ RSI_OVERSOLD   = 30  # fallback only
 RSI_OVERBOUGHT = 85  # fallback only
 TARGET_PROXIMITY_PCT = 3
 EXECUTION_FILL_INR = 1000.0
+FILL_LBL = f"₹{int(EXECUTION_FILL_INR):,}"  # label for the order size in messages
 INR_GUARD_PCT = 5
 BINANCE_DEPTH_LIMIT = 100
 
@@ -589,7 +590,7 @@ def resolve_fx(state):
         if v and v > 0:
             bank = v
             break
-    tickers = _fetch_json(f"{USDT_INR_TICKER_URL}?_={int(time.time())}")
+    tickers = _fetch_json(f"{USDT_INR_TICKER_URL}&_={int(time.time())}")
     usdt_pair = next((t for t in tickers if isinstance(t, dict) and str(t.get("market", "")).upper() == "USDTINR"), None) if isinstance(tickers, list) else None
     reading = _num(usdt_pair.get("last_price")) if isinstance(usdt_pair, dict) else None
     if reading is not None and not 50 <= reading <= 300:
@@ -1274,6 +1275,8 @@ def classify_holding(coin_id, md, item, ta, macro_ta, dca_log, rate, cg=None):
             above_low = (ask_fill_inr - gate_low) / gate_low * 100
             near_low_pct = ta.get("nearLowThresholdPct", DCA_DIP_NEAR_PCT)
             near_low = above_low <= near_low_pct
+            above_low_fair = (cur - gate_low) / gate_low * 100
+            near_low_fair = above_low_fair <= near_low_pct
             rsi_threshold = ta.get("rsiOversoldThreshold", RSI_OVERSOLD)
             # live AND last-closed RSI must both be oversold: an intraday spike down alone isn't enough to add
             rsi_live_oversold = live_rsi is not None and live_rsi <= rsi_threshold
@@ -1285,7 +1288,7 @@ def classify_holding(coin_id, md, item, ta, macro_ta, dca_log, rate, cg=None):
                 dca_gap_pct, dca_required_gap_pct, next_dca_price = gap["gapPct"], gap["requiredGapPct"], gap["nextDcaPrice"]
                 if gap["cleared"]:
                     signal, strength = "ACCUMULATE", math.floor(strength + 30 + rel_bonus + 0.5)
-                    gap_note = "" if (last_log is None or gap["gapPct"] is None) else f" Also {gap['gapPct']:.2f}% below last DCA ({fmt_inr(gap['lastDcaPrice'])}) at the current ₹1,000 buy fill — a real step down."
+                    gap_note = "" if (last_log is None or gap["gapPct"] is None) else f" Also {gap['gapPct']:.2f}% below last DCA ({fmt_inr(gap['lastDcaPrice'])}) at the current {FILL_LBL} buy fill — a real step down."
                     reason = f"{depth:.2f}% below ATH{yr_note}, {above_low:.2f}% above its {gate_window}d low (within this coin's own ≤{near_low_pct:.2f}% band), RSI {live_rsi:.2f} (oversold vs this coin's own ≤{rsi_threshold:.2f} bottom zone) — conditions met.{gap_note}{rel_note}"
                 else:
                     g = gap["gapPct"]
@@ -1293,9 +1296,12 @@ def classify_holding(coin_id, md, item, ta, macro_ta, dca_log, rate, cg=None):
                     if g is None:
                         pos = "its previous DCA price is invalid"
                     else:
-                        pos = f"only {g:.2f}% below last DCA ({last_txt}) at the current ₹1,000 buy fill" if g >= 0 else f"{abs(g):.2f}% above last DCA ({last_txt}) at the current ₹1,000 buy fill, not below it"
+                        pos = f"only {g:.2f}% below last DCA ({last_txt}) at the current {FILL_LBL} buy fill" if g >= 0 else f"{abs(g):.2f}% above last DCA ({last_txt}) at the current {FILL_LBL} buy fill, not below it"
                     step = f" (DCA #{gap['stepCount'] + 1})" if gap["stepCount"] > 1 else ""
                     reason = f"Still meets add conditions, but {pos}. Needs ≥{gap['requiredGapPct']:.2f}% below that{step} — next DCA near {fmt_inr(gap['nextDcaPrice'])}. Held at WAIT.{rel_note}"
+            elif (not near_low) and near_low_fair and rsi_oversold:
+                reason = (f"Dip met at market ({above_low_fair:.2f}% above its {gate_window}d low, RSI oversold), but the {FILL_LBL} ask fill is {above_low:.2f}% above it "
+                          f"(spread/slippage) — outside the ≤{near_low_pct:.2f}% band, not tradable at this price now.")
             elif near_low and rsi_live_oversold and not rsi_closed_oversold:
                 reason = f"{depth:.2f}% below ATH{yr_note}, near its {gate_window}d low, live RSI {live_rsi:.2f} is oversold (≤{rsi_threshold:.2f}), but the last daily close (RSI {f2(ta.get('rsi'))}) hasn't confirmed it yet — waiting for a daily close."
             elif near_low and not rsi_oversold:
@@ -1303,7 +1309,15 @@ def classify_holding(coin_id, md, item, ta, macro_ta, dca_log, rate, cg=None):
             else:
                 reason = f"{depth:.2f}% below ATH{yr_note}, but {abs(above_low):.2f}% {'above' if above_low >= 0 else 'below'} its {gate_window}d low — outside this coin's own ≤{near_low_pct:.2f}% near-low band."
         elif ta and ta.get("rollingLow") is not None and gate_low and gate_low > 0 and cur is not None and ask_fill_inr is None:
-            reason = f"Cannot verify proximity to its {gate_window}d low: a complete ₹{int(EXECUTION_FILL_INR)} ask-side fill is unavailable from Binance."
+            near_low_pct = ta.get("nearLowThresholdPct", DCA_DIP_NEAR_PCT)
+            thr = ta.get("rsiOversoldThreshold", RSI_OVERSOLD)
+            fair_above = (cur - gate_low) / gate_low * 100
+            rsi_ok = live_rsi is not None and live_rsi <= thr and ta.get("rsi") is not None and ta["rsi"] <= thr
+            if fair_above <= near_low_pct and rsi_ok:
+                reason = (f"Dip met at market ({fair_above:.2f}% above its {gate_window}d low, RSI oversold), but a complete {FILL_LBL} ask fill "
+                          "is unavailable from Binance — not tradable now.")
+            else:
+                reason = f"Cannot verify proximity to its {gate_window}d low: a complete {FILL_LBL} ask-side fill is unavailable from Binance."
         else:
             reason = "Not enough price history loaded yet to judge proximity to its recent-range low."
 
@@ -1315,10 +1329,13 @@ def classify_holding(coin_id, md, item, ta, macro_ta, dca_log, rate, cg=None):
     ema_stretch_pct = (cur - live_ema_long) / live_ema_long * 100 if (live_ema_long is not None and live_ema_long > 0 and cur is not None) else None
     surge_30d_pct = calc_return_pct(live_closes, 30)
     pre_swing = (signal, strength, reason)
+    bid_fill_inr = md.get("bidFillInr")
     if swing_high is not None and cur is not None and signal not in ("EXIT", "ACCUMULATE", "TRIM"):
-        below_high_pct = (swing_high - cur) / swing_high * 100
         near_high_pct = (ta or {}).get("nearLowThresholdPct", DCA_DIP_NEAR_PCT)
-        near_high = below_high_pct <= near_high_pct
+        below_high_fair = (swing_high - cur) / swing_high * 100
+        below_high_pct = (swing_high - (bid_fill_inr if bid_fill_inr is not None else cur)) / swing_high * 100
+        near_high_fair = below_high_fair <= near_high_pct
+        near_high = bid_fill_inr is not None and below_high_pct <= near_high_pct  # judged on the sell fill you could actually get
         ob = (ta or {}).get("rsiOverboughtThreshold", RSI_OVERBOUGHT)
         closed_rsi = (ta or {}).get("rsi")
         rsi_live_ob = live_rsi is not None and live_rsi >= ob
@@ -1339,6 +1356,10 @@ def classify_holding(coin_id, md, item, ta, macro_ta, dca_log, rate, cg=None):
                 reason = f"{below_high_pct:.2f}% below its {swing_window}d high with extreme RSI ({live_rsi:.2f}) and +{surge_30d_pct:.2f}% in 30d, but still {abs(ema_stretch_pct):.2f}% below EMA-200 — holding to avoid trimming a downtrend bounce."
             else:
                 reason = f"{below_high_pct:.2f}% below its {swing_window}d high with extreme RSI ({live_rsi:.2f}), but not parabolic enough yet (needs above EMA-200 and ≥+{SWING_TRIM_EMA_STRETCH_PCT:.2f}% EMA or ≥+{SWING_TRIM_SURGE_30D_PCT:.2f}% 30d) — holding to avoid trimming early."
+        elif near_high_fair and not near_high and rsi_live_ob and rsi_closed_ob and parabolic:
+            peak = f"Peak conditions met at market ({below_high_fair:.2f}% below its {swing_window}d high, RSI extreme, stretched)"
+            reason = (f"{peak}, but a complete {FILL_LBL} sell fill is unavailable from Binance — not tradable now." if bid_fill_inr is None else
+                      f"{peak}, but the {FILL_LBL} sell fill is {below_high_pct:.2f}% below the high (spread/slippage) — outside the ≤{near_high_pct:.2f}% band, not tradable at this price now.")
         elif lean == "swing" and ((add_reason_shown and signal == "WAIT") or (ath_pct is not None and ath_pct > ath_tiers["watch"])):
             lead = f"{below_high_pct:.1f}% below its {swing_window}d high"
             reason = (f"{lead} (within this coin's own ≤{near_high_pct:.2f}% band), but RSI ({f2(live_rsi)}) hasn't reached this coin's own overbought zone (≥{ob:.2f}) yet."
@@ -1347,12 +1368,8 @@ def classify_holding(coin_id, md, item, ta, macro_ta, dca_log, rate, cg=None):
         elif near_high:
             reason = f"{reason} Also {below_high_pct:.2f}% below its {swing_window}d high, but RSI ({f2(live_rsi)}) hasn't reached this coin's own overbought zone (≥{ob:.2f}) yet."
 
-    bid_fill_inr = md.get("bidFillInr")
     if signal == "SWING TRIM":
-        if bid_fill_inr is None:
-            signal, strength, reason = pre_swing
-            reason = f"{reason} (Swing trim held back: Binance bid depth < ₹{int(EXECUTION_FILL_INR)} — ₹{int(EXECUTION_FILL_INR)} sell fill unverified.)"
-        elif cur and cur > 0:
+        if cur and cur > 0:
             under = (1 - bid_fill_inr / cur) * 100
             if under > INR_GUARD_PCT:
                 signal, strength, reason = pre_swing
